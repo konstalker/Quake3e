@@ -79,7 +79,7 @@ new gamestate_t, potentially several times during an established connection
 typedef struct {
 	int		p_cmdNumber;		// cl.cmdNumber when packet was sent
 	int		p_serverTime;		// usercmd->serverTime when packet was sent
-	int		p_realtime;			// cls.realtime when packet was sent
+	int		p_realtime;			// Sys_Milliseconds() when packet was sent (wall clock, for ping)
 } outPacket_t;
 
 // the parseEntities array must be large enough to hold PACKET_BACKUP frames of
@@ -473,7 +473,6 @@ qboolean CL_GetModeInfo( int *width, int *height, float *windowAspect, int mode,
 //
 void CL_InitInput( void );
 void CL_ClearInput( void );
-void CL_SendCmd( void );
 void CL_WritePacket( int repeat );
 
 //

@@ -307,7 +307,9 @@ static void CL_ParseSnapshot( msg_t *msg ) {
 	for ( i = 0 ; i < PACKET_BACKUP ; i++ ) {
 		packetNum = ( clc.netchan.outgoingSequence - 1 - i ) & PACKET_MASK;
 		if ( cl.snap.ps.commandTime - cl.outPackets[packetNum].p_serverTime >= 0 ) {
-			cl.snap.ping = cls.realtime - cl.outPackets[ packetNum ].p_realtime;
+			// wall clock on both sides: cls.realtime advances only per
+			// rendered frame and would quantize ping to the frame interval
+			cl.snap.ping = Sys_Milliseconds() - cl.outPackets[ packetNum ].p_realtime;
 			break;
 		}
 	}

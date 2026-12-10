@@ -1184,6 +1184,10 @@ void CL_ResetOldGame( void );
 void CL_Shutdown( const char *finalmsg, qboolean quit );
 void CL_Frame( int msec, int realMsec );
 void CL_SendCmdAt( int now );
+int CL_CmdMsec( void );
+// fixed client cmd timestep in msec (cl_cmdMsec cvar)
+int Com_PhysicsFPS( void );
+// measured physics step rate (steps/sec), 0 on dedicated builds
 // builds fixed-step usercmds and sends due packets up to "now"
 // (com_frameTime domain); used by the Com_Frame wait-loop pump
 qboolean CL_GameCommand( void );

@@ -67,6 +67,34 @@ static cvar_t *cl_consoleKeys;
 static int in_eventTime = 0;
 static qboolean mouse_focus;
 
+// offset between the SDL_GetTicks() clock (event timestamps) and the
+// Sys_Milliseconds() clock (engine event times), captured per poll batch
+static int in_eventTimeOffset = 0;
+static qboolean in_eventTimeOffsetValid = qfalse;
+
+/*
+===============
+IN_EventTime
+
+Convert an SDL event timestamp into the Sys_Milliseconds() domain.
+Falls back to the poll time (in_eventTime) when the event carries no
+timestamp or the SDL clock is unavailable.
+===============
+*/
+static int IN_EventTime( const SDL_Event *e )
+{
+	int evTime;
+
+	if ( !in_eventTimeOffsetValid || !e->common.timestamp ) {
+		return in_eventTime;
+	}
+	evTime = (int)e->common.timestamp + in_eventTimeOffset;
+	if ( evTime > in_eventTime ) {
+		evTime = in_eventTime;	// clock skew: an event cannot be from the future
+	}
+	return evTime;
+}
+
 #define CTRL(a) ((a)-'a'+1)
 
 /*
@@ -861,6 +889,87 @@ static void IN_GamepadMove( void )
 
 /*
 ===============
+IN_HatChanged
+
+Queue key releases for the old hat directions and presses for the
+new ones. Used by both the polled path in IN_JoyMove and the
+SDL_JOYHATMOTION event path in HandleEvents, so a hat tap shorter
+than a frame is not lost when events are delivered.
+===============
+*/
+static void IN_HatChanged( int hat, Uint8 oldValue, Uint8 newValue, int evTime )
+{
+	// release event
+	switch( oldValue ) {
+		case SDL_HAT_UP:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 0], qfalse, 0, NULL );
+			break;
+		case SDL_HAT_RIGHT:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 1], qfalse, 0, NULL );
+			break;
+		case SDL_HAT_DOWN:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 2], qfalse, 0, NULL );
+			break;
+		case SDL_HAT_LEFT:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 3], qfalse, 0, NULL );
+			break;
+		case SDL_HAT_RIGHTUP:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 0], qfalse, 0, NULL );
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 1], qfalse, 0, NULL );
+			break;
+		case SDL_HAT_RIGHTDOWN:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 2], qfalse, 0, NULL );
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 1], qfalse, 0, NULL );
+			break;
+		case SDL_HAT_LEFTUP:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 0], qfalse, 0, NULL );
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 3], qfalse, 0, NULL );
+			break;
+		case SDL_HAT_LEFTDOWN:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 2], qfalse, 0, NULL );
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 3], qfalse, 0, NULL );
+			break;
+		default:
+			break;
+	}
+	// press event
+	switch( newValue ) {
+		case SDL_HAT_UP:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 0], qtrue, 0, NULL );
+			break;
+		case SDL_HAT_RIGHT:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 1], qtrue, 0, NULL );
+			break;
+		case SDL_HAT_DOWN:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 2], qtrue, 0, NULL );
+			break;
+		case SDL_HAT_LEFT:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 3], qtrue, 0, NULL );
+			break;
+		case SDL_HAT_RIGHTUP:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 0], qtrue, 0, NULL );
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 1], qtrue, 0, NULL );
+			break;
+		case SDL_HAT_RIGHTDOWN:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 2], qtrue, 0, NULL );
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 1], qtrue, 0, NULL );
+			break;
+		case SDL_HAT_LEFTUP:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 0], qtrue, 0, NULL );
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 3], qtrue, 0, NULL );
+			break;
+		case SDL_HAT_LEFTDOWN:
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 2], qtrue, 0, NULL );
+			Com_QueueEvent( evTime, SE_KEY, hat_keys[4*hat + 3], qtrue, 0, NULL );
+			break;
+		default:
+			break;
+	}
+}
+
+
+/*
+===============
 IN_JoyMove
 ===============
 */
@@ -938,77 +1047,15 @@ static void IN_JoyMove( void )
 		}
 	}
 
-	// update hat state
+	// update hat state (also maintained by SDL_JOYHATMOTION events in
+	// HandleEvents; this polled path remains as a fallback)
 	if (hats != stick_state.oldhats)
 	{
 		for( i = 0; i < 4; i++ ) {
-			if( ((Uint8 *)&hats)[i] != ((Uint8 *)&stick_state.oldhats)[i] ) {
-				// release event
-				switch( ((Uint8 *)&stick_state.oldhats)[i] ) {
-					case SDL_HAT_UP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_DOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					default:
-						break;
-				}
-				// press event
-				switch( ((Uint8 *)&hats)[i] ) {
-					case SDL_HAT_UP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_DOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					default:
-						break;
-				}
+			Uint8 oldHat = ((Uint8 *)&stick_state.oldhats)[i];
+			Uint8 newHat = ((Uint8 *)&hats)[i];
+			if( oldHat != newHat ) {
+				IN_HatChanged( i, oldHat, newHat, in_eventTime );
 			}
 		}
 	}
@@ -1146,17 +1193,24 @@ void HandleEvents( void )
 {
 	SDL_Event e;
 	keyNum_t key = 0;
+	int evTime;
+	Uint32 nowTicks;
 	static keyNum_t lastKeyDown = 0;
 
 	if ( !SDL_WasInit( SDL_INIT_VIDEO ) )
 			return;
 
 	in_eventTime = Sys_Milliseconds();
+	nowTicks = SDL_GetTicks();
+	in_eventTimeOffsetValid = ( nowTicks != 0 );
+	in_eventTimeOffset = in_eventTime - (int)nowTicks;
 
 	IN_SyncModifiers();
 
 	while ( SDL_PollEvent( &e ) )
 	{
+		evTime = IN_EventTime( &e );
+
 		switch( e.type )
 		{
 			case SDL_KEYDOWN:
@@ -1171,17 +1225,17 @@ void HandleEvents( void )
 				}
 
 				if ( key ) {
-					Com_QueueEvent( in_eventTime, SE_KEY, key, qtrue, 0, NULL );
+					Com_QueueEvent( evTime, SE_KEY, key, qtrue, 0, NULL );
 
 					if ( key == K_BACKSPACE )
-						Com_QueueEvent( in_eventTime, SE_CHAR, CTRL('h'), 0, 0, NULL );
+						Com_QueueEvent( evTime, SE_CHAR, CTRL('h'), 0, 0, NULL );
 					else if ( key == K_ESCAPE )
-						Com_QueueEvent( in_eventTime, SE_CHAR, key, 0, 0, NULL );
+						Com_QueueEvent( evTime, SE_CHAR, key, 0, 0, NULL );
 					else if( keys[K_CTRL].down && key >= 'a' && key <= 'z' )
-						Com_QueueEvent( in_eventTime, SE_CHAR, CTRL(key), 0, 0, NULL );
+						Com_QueueEvent( evTime, SE_CHAR, CTRL(key), 0, 0, NULL );
 #ifdef MACOS_X
 					else if( keys[K_COMMAND].down && key == 'v' )
-						Com_QueueEvent( in_eventTime, SE_CHAR, CTRL(key), 0, 0, NULL );
+						Com_QueueEvent( evTime, SE_CHAR, CTRL(key), 0, 0, NULL );
 #endif
 				}
 
@@ -1190,7 +1244,7 @@ void HandleEvents( void )
 
 			case SDL_KEYUP:
 				if( ( key = IN_TranslateSDLToQ3Key( &e.key.keysym, qfalse ) ) )
-					Com_QueueEvent( in_eventTime, SE_KEY, key, qfalse, 0, NULL );
+					Com_QueueEvent( evTime, SE_KEY, key, qfalse, 0, NULL );
 
 				lastKeyDown = 0;
 				break;
@@ -1235,11 +1289,11 @@ void HandleEvents( void )
 						{
 							if ( IN_IsConsoleKey( 0, utf32 ) )
 							{
-								Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qtrue, 0, NULL );
-								Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qfalse, 0, NULL );
+								Com_QueueEvent( evTime, SE_KEY, K_CONSOLE, qtrue, 0, NULL );
+								Com_QueueEvent( evTime, SE_KEY, K_CONSOLE, qfalse, 0, NULL );
 							}
 							else
-								Com_QueueEvent( in_eventTime, SE_CHAR, utf32, 0, 0, NULL );
+								Com_QueueEvent( evTime, SE_CHAR, utf32, 0, 0, NULL );
 						}
 					}
 				}
@@ -1250,7 +1304,7 @@ void HandleEvents( void )
 				{
 					if( !e.motion.xrel && !e.motion.yrel )
 						break;
-					Com_QueueEvent( in_eventTime, SE_MOUSE, e.motion.xrel, e.motion.yrel, 0, NULL );
+					Com_QueueEvent( evTime, SE_MOUSE, e.motion.xrel, e.motion.yrel, 0, NULL );
 				}
 				break;
 
@@ -1267,7 +1321,7 @@ void HandleEvents( void )
 						case SDL_BUTTON_X2:     b = K_MOUSE5;     break;
 						default:                b = K_AUX1 + ( e.button.button - SDL_BUTTON_X2 + 1 ) % 16; break;
 					}
-					Com_QueueEvent( in_eventTime, SE_KEY, b,
+					Com_QueueEvent( evTime, SE_KEY, b,
 						( e.type == SDL_MOUSEBUTTONDOWN ? qtrue : qfalse ), 0, NULL );
 				}
 				break;
@@ -1275,13 +1329,13 @@ void HandleEvents( void )
 			case SDL_MOUSEWHEEL:
 				if( e.wheel.y > 0 )
 				{
-					Com_QueueEvent( in_eventTime, SE_KEY, K_MWHEELUP, qtrue, 0, NULL );
-					Com_QueueEvent( in_eventTime, SE_KEY, K_MWHEELUP, qfalse, 0, NULL );
+					Com_QueueEvent( evTime, SE_KEY, K_MWHEELUP, qtrue, 0, NULL );
+					Com_QueueEvent( evTime, SE_KEY, K_MWHEELUP, qfalse, 0, NULL );
 				}
 				else if( e.wheel.y < 0 )
 				{
-					Com_QueueEvent( in_eventTime, SE_KEY, K_MWHEELDOWN, qtrue, 0, NULL );
-					Com_QueueEvent( in_eventTime, SE_KEY, K_MWHEELDOWN, qfalse, 0, NULL );
+					Com_QueueEvent( evTime, SE_KEY, K_MWHEELDOWN, qtrue, 0, NULL );
+					Com_QueueEvent( evTime, SE_KEY, K_MWHEELDOWN, qfalse, 0, NULL );
 				}
 				break;
 
@@ -1290,6 +1344,53 @@ void HandleEvents( void )
 			case SDL_CONTROLLERDEVICEREMOVED:
 				if ( in_joystick->integer )
 					IN_InitJoystick();
+				break;
+
+			// Controller buttons arrive as events: queue them with their
+			// real timestamps so taps shorter than a frame are not lost.
+			// The polled path in IN_GamepadMove remains as a fallback and
+			// is a no-op for buttons already seen here (via stick_state).
+			case SDL_CONTROLLERBUTTONDOWN:
+			case SDL_CONTROLLERBUTTONUP:
+				if ( gamepad ) {
+					int idx = e.cbutton.button - SDL_CONTROLLER_BUTTON_A;
+					if ( idx >= 0 && idx < (int)ARRAY_LEN( stick_state.buttons ) ) {
+						qboolean pressed = ( e.type == SDL_CONTROLLERBUTTONDOWN );
+						stick_state.buttons[idx] = pressed;
+#if SDL_VERSION_ATLEAST( 2, 0, 14 )
+						if ( idx >= SDL_CONTROLLER_BUTTON_MISC1 ) {
+							Com_QueueEvent( evTime, SE_KEY, K_PAD0_MISC1 + idx - SDL_CONTROLLER_BUTTON_MISC1, pressed, 0, NULL );
+						} else
+#endif
+						{
+							Com_QueueEvent( evTime, SE_KEY, K_PAD0_A + idx, pressed, 0, NULL );
+						}
+					}
+				}
+				break;
+
+			// Plain joystick buttons/hats (not when the device is open as a
+			// gamepad: controller events already cover it, and the polled
+			// path in IN_JoyMove is skipped for gamepads)
+			case SDL_JOYBUTTONDOWN:
+			case SDL_JOYBUTTONUP:
+				if ( stick && !gamepad && SDL_JoystickInstanceID( stick ) == e.jbutton.which
+					&& e.jbutton.button < ARRAY_LEN( stick_state.buttons ) ) {
+					qboolean pressed = ( e.type == SDL_JOYBUTTONDOWN );
+					stick_state.buttons[e.jbutton.button] = pressed;
+					Com_QueueEvent( evTime, SE_KEY, K_JOY1 + e.jbutton.button, pressed, 0, NULL );
+				}
+				break;
+
+			case SDL_JOYHATMOTION:
+				if ( stick && !gamepad && SDL_JoystickInstanceID( stick ) == e.jhat.which
+					&& e.jhat.hat < 4 ) {
+					Uint8 oldHat = ((Uint8 *)&stick_state.oldhats)[e.jhat.hat];
+					if ( oldHat != e.jhat.value ) {
+						IN_HatChanged( e.jhat.hat, oldHat, e.jhat.value, evTime );
+						((Uint8 *)&stick_state.oldhats)[e.jhat.hat] = e.jhat.value;
+					}
+				}
 				break;
 #endif
 

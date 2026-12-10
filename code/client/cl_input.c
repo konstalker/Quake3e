@@ -37,7 +37,7 @@ render framerate. At most CL_CMD_MAX_CATCHUP_MSEC of backlog is
 simulated per CL_Frame; older time is dropped to avoid bursts
 of stale commands after hitches/pauses.
 */
-#define CL_CMD_DEFAULT_MSEC	8
+#define CL_CMD_DEFAULT_MSEC	4	// matches the cl_cmdMsec cvar default
 #define CL_CMD_MAX_CATCHUP_MSEC	200
 #define CL_CMD_MAX_PER_FRAME	32
 
@@ -53,13 +53,13 @@ static int	lastMouseTime;		// com_frameTime of last mouse consumption
 static int	packetAcc;			// fractional cl_maxpackets accumulator, in step*packets units
 static int	lastPacketCmdTime;	// cmdTime of last sent packet (download gate)
 
-static int CL_CmdMsec( void ) {
+int CL_CmdMsec( void ) {
 	int	v = cl_cmdMsec ? cl_cmdMsec->integer : CL_CMD_DEFAULT_MSEC;
 
 	if ( v < 1 )
 		v = 1;
-	if ( v > 100 )
-		v = 100;
+	if ( v > 20 )
+		v = 20;
 	return v;
 }
 
@@ -257,6 +257,24 @@ static float CL_KeyState( kbutton_t *key ) {
 
 		if ( (int)s >= curWindowEnd ) {
 			break;	// starts in a future window
+		}
+		if ( (int)e <= curWindowStart ) {
+			// interval lies entirely in windows that were already
+			// consumed before the event was dispatched (main thread
+			// was busy rendering): credit it late (capped at one
+			// window) instead of dropping the press entirely
+			int	dur = (int)e - (int)s;
+			msec += dur < CL_CmdMsec() ? dur : CL_CmdMsec();
+			// pop the oldest interval (same shift as below)
+			{
+				int	i;
+				for ( i = 1; i < key->intervalCount; i++ ) {
+					key->intervalStart[i-1] = key->intervalStart[i];
+					key->intervalEnd[i-1] = key->intervalEnd[i];
+				}
+				key->intervalCount--;
+			}
+			continue;
 		}
 		overlapStart = (int)s > curWindowStart ? (int)s : curWindowStart;
 		overlapEnd = (int)e < curWindowEnd ? (int)e : curWindowEnd;
@@ -935,7 +953,8 @@ static qboolean CL_ReadyToSendPacket( void ) {
 	}
 
 	oldPacketNum = (clc.netchan.outgoingSequence - 1) & PACKET_MASK;
-	delta = cls.realtime - cl.outPackets[ oldPacketNum ].p_realtime;
+	// p_realtime is a Sys_Milliseconds() wall-clock stamp (see CL_WritePacket)
+	delta = Sys_Milliseconds() - cl.outPackets[ oldPacketNum ].p_realtime;
 	if ( delta < 1000 / cl_maxpackets->integer ) {
 		// the accumulated commands will go out in the next packet
 		return qfalse;
@@ -1053,7 +1072,9 @@ void CL_WritePacket( int repeat ) {
 	// deliver the message
 	//
 	packetNum = clc.netchan.outgoingSequence & PACKET_MASK;
-	cl.outPackets[ packetNum ].p_realtime = cls.realtime;
+	// wall-clock stamp for ping measurement: cls.realtime only advances
+	// per rendered frame, which would quantize ping to the frame interval
+	cl.outPackets[ packetNum ].p_realtime = Sys_Milliseconds();
 	cl.outPackets[ packetNum ].p_serverTime = oldcmd->serverTime;
 	cl.outPackets[ packetNum ].p_cmdNumber = cl.cmdNumber;
 	clc.lastPacketSentTime = cls.realtime;
@@ -1086,8 +1107,9 @@ CL_SendCmdAt
 
 Builds fixed-step usercmds up to "now" and sends due packets
 (see CL_CreateNewCommandsAt/CL_PacketDue). Called from
-CL_Frame with com_frameTime and from the Com_Frame wait-loop
-pump with the current event time, so gameplay network traffic
+Com_PhysicsStep on the physics thread (and, as a fallback if
+that thread could not be created, from the Com_Frame wait-loop
+pump with the current event time), so gameplay network traffic
 runs on the cl_cmdMsec cadence even between rendered frames.
 While connecting (no gamestate, hence no cmd steps) packets
 are still sent at the old realtime-based retransmit cadence.
@@ -1115,16 +1137,6 @@ void CL_SendCmdAt( int now ) {
 }
 
 
-/*
-=================
-CL_SendCmd
-
-Called every frame to build and send command packets to the server.
-=================
-*/
-void CL_SendCmd( void ) {
-	CL_SendCmdAt( com_frameTime );
-}
 
 
 /*
@@ -1212,8 +1224,8 @@ void CL_InitInput( void ) {
 	cl_anglespeedkey = Cvar_Get( "cl_anglespeedkey", "1.5", 0 );
 	Cvar_SetDescription( cl_anglespeedkey, "Set the speed that the direction keys (not mouse) change the view angle." );
 
-	cl_cmdMsec = Cvar_Get ("cl_cmdMsec", "8", CVAR_ARCHIVE_ND );
-	Cvar_CheckRange( cl_cmdMsec, "4", "50", CV_INTEGER );
+	cl_cmdMsec = Cvar_Get ("cl_cmdMsec", "4", CVAR_ARCHIVE_ND );
+	Cvar_CheckRange( cl_cmdMsec, "1", "20", CV_INTEGER );
 	Cvar_SetDescription( cl_cmdMsec, "Fixed timestep (msec) for generating usercmds and sampling keys/mouse, independent of the render framerate. Lower values give finer physics steps but more commands to send." );
 
 	cl_maxpackets = Cvar_Get ("cl_maxpackets", "125", CVAR_ARCHIVE );

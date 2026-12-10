@@ -131,6 +131,7 @@ qboolean com_protocolCompat;
 #ifndef DEDICATED
 cvar_t	*com_maxfps;
 cvar_t	*com_fpsSync;
+cvar_t	*com_physicsFPS;
 cvar_t	*com_maxfpsUnfocused;
 cvar_t	*com_yieldCPU;
 cvar_t	*com_timedemo;
@@ -4238,7 +4239,9 @@ void Com_Init( char *commandLine ) {
 	Cvar_SetDescription( com_maxfps, "Sets maximum frames per second. 0 = unlimited. The requested rate is hit exactly on average (fractional frame intervals), e.g. 240 stays 240. Ignored while com_fpsSync is enabled." );
 	com_fpsSync = Cvar_Get( "com_fpsSync", "0", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_fpsSync, "0", "1", CV_INTEGER );
-	Cvar_SetDescription( com_fpsSync, "Synchronize the frame rate cap with the current monitor refresh rate, overriding com_maxfps. com_maxfpsUnfocused still applies when the window is unfocused." );
+	Cvar_SetDescription( com_fpsSync, "Synchronize the (software) frame rate cap with the current monitor refresh rate, overriding com_maxfps. This is a pacing cap in Com_Frame, not V-Sync: it is ignored while r_swapInterval is 1 (V-Sync already paces to the refresh rate, and double pacing causes judder). com_maxfpsUnfocused still applies when the window is unfocused." );
+	com_physicsFPS = Cvar_Get( "com_physicsFPS", "0", CVAR_ROM );
+	Cvar_SetDescription( com_physicsFPS, "Measured physics step rate (steps per second), updated by the physics thread. Read-only." );
 	com_maxfpsUnfocused = Cvar_Get( "com_maxfpsUnfocused", "60", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_maxfpsUnfocused, "0", "1000", CV_INTEGER );
 	Cvar_SetDescription( com_maxfpsUnfocused, "Sets maximum frames per second in unfocused game window." );
@@ -4620,9 +4623,19 @@ thread as fallback if the thread could not be created.
 "now" is in the Sys_Milliseconds/com_frameTime domain.
 =================
 */
+static volatile int	com_physicsFPSValue = 0;
+
+int Com_PhysicsFPS( void ) {
+	return com_physicsFPSValue;
+}
+
 #ifndef DEDICATED
 static int	physicsLastTime;
 static int	physicsSvAccum;
+static int	physicsStepCount;
+static int	physicsFpsWindowStart;
+
+#define COM_PHYSICS_MAX_TICKS_PER_STEP	5
 
 static void Com_PhysicsStep( int now ) {
 	int	elapsed;
@@ -4639,15 +4652,43 @@ static void Com_PhysicsStep( int now ) {
 
 	Com_LockEngine();
 
-	physicsSvAccum += elapsed;
-	if ( physicsSvAccum >= 4 ) {
-		// SV_Frame would block in Sys_Sleep(-1) when dedicated
-		// with no server running; the physics thread must never
-		// sleep indefinitely while holding the engine lock
-		if ( !( com_dedicated->integer && !com_sv_running->integer ) ) {
-			SV_Frame( Com_ModifyMsec( physicsSvAccum ) );
+	// physics FPS measurement: steps executed per second
+	physicsStepCount++;
+	if ( !physicsFpsWindowStart ) {
+		physicsFpsWindowStart = now;
+	} else if ( now - physicsFpsWindowStart >= 1000 ) {
+		com_physicsFPSValue = physicsStepCount * 1000 / ( now - physicsFpsWindowStart );
+		physicsStepCount = 0;
+		physicsFpsWindowStart = now;
+		if ( com_physicsFPS ) {
+			Cvar_SetIntegerValue( "com_physicsFPS", com_physicsFPSValue );
 		}
+	}
+
+	// server ticks: exactly one SV_Frame tick per call, so every
+	// tick does the same amount of work (one GAME_RUN_FRAME plus
+	// fixed per-tick overhead) regardless of scheduling jitter.
+	// SV_Frame would block in Sys_Sleep(-1) when dedicated with
+	// no server running; never sleep indefinitely under the lock.
+	physicsSvAccum += elapsed;
+	{
+		const int	svFps = Cvar_VariableIntegerValue( "sv_fps" );
+
+	if ( svFps > 0 && !( com_dedicated->integer && !com_sv_running->integer ) ) {
+		const int	tickMsec = 1000 / svFps;
+		int		ticks = 0;
+
+		while ( physicsSvAccum >= tickMsec && ticks < COM_PHYSICS_MAX_TICKS_PER_STEP ) {
+			SV_Frame( Com_ModifyMsec( tickMsec ) );
+			physicsSvAccum -= tickMsec;
+			ticks++;
+		}
+		if ( physicsSvAccum >= tickMsec ) {
+			physicsSvAccum = 0;	// drop backlog after extreme hitches
+		}
+	} else {
 		physicsSvAccum = 0;
+	}
 	}
 
 	CL_SendCmdAt( now );
@@ -4662,33 +4703,63 @@ static void Com_PhysicsStep( int now ) {
 =================
 Com_PhysicsThread
 
-Independent simulation thread: ticks server physics and
-client input/network steps at their fixed cadences without
-waiting for render frames, and without delaying renders
-beyond the (short) engine-lock sections. Uses
-Sys_Milliseconds() only (never Com_Milliseconds(), which
-pumps OS events owned by the main thread).
+Independent simulation thread with a stable fixed cadence:
+iterations are deadline-scheduled at exactly cl_cmdMsec
+intervals (microsecond clock), sleeping most of the remainder
+and spinning the last ~1ms, so every step starts on schedule
+and takes the same total time regardless of how long the work
+itself took. Overruns (step took longer than the period, e.g.
+lock contention with the render thread) drop missed beats and
+resync instead of bursting. Server ticks inside each step are
+also fixed-size (see Com_PhysicsStep).
+Uses Sys_Milliseconds()/Sys_Microseconds() only (never
+Com_Milliseconds(), which pumps OS events owned by the main
+thread).
 =================
 */
 #ifndef DEDICATED
 static int Com_PhysicsThread( void *data ) {
+	int64_t	nextDeadline;
+
 	(void)data;
 
 	physicsLastTime = Sys_Milliseconds();
 	physicsSvAccum = 0;
+	physicsStepCount = 0;
+	physicsFpsWindowStart = 0;
+	nextDeadline = Sys_Microseconds();
 
 	while ( !com_shuttingDown ) {
+		int64_t	periodUs, nowUs, sleepUs;
+
 		if ( Q_setjmp( abortframe ) ) {
 			// ERR_DROP/DISCONNECT: Com_Error already shut down
 			// server/client; release lock levels leaked by unwind
 			Com_ForceUnlockEngine();
 			physicsLastTime = Sys_Milliseconds();
 			physicsSvAccum = 0;
+			nextDeadline = Sys_Microseconds();
 			continue;
 		}
 
 		Com_PhysicsStep( Sys_Milliseconds() );
-		Sys_Sleep( 1 );
+
+		periodUs = (int64_t)CL_CmdMsec() * 1000;
+		nowUs = Sys_Microseconds();
+		nextDeadline += periodUs;
+
+		if ( nextDeadline <= nowUs ) {
+			// overrun: drop missed beats and resync
+			nextDeadline = nowUs + periodUs;
+		} else {
+			sleepUs = nextDeadline - nowUs;
+			if ( sleepUs > 2000 ) {
+				Sys_Sleep( (int)( ( sleepUs - 1000 ) / 1000 ) );
+			}
+			while ( !com_shuttingDown && Sys_Microseconds() < nextDeadline ) {
+				// spin the final stretch for a stable cadence
+			}
+		}
 	}
 
 	return 0;
@@ -4705,6 +4776,7 @@ void Com_Frame( qboolean noDelay ) {
 #ifndef DEDICATED
 	static int bias = 0;
 	static int fpsAcc = 0;	// Bresenham accumulator for fractional frame intervals
+	static int lastFps = -1;	// fps fpsAcc was accumulated for (reset on change)
 	static int syncedFps = 0;	// cached monitor refresh rate for com_fpsSync
 	static int nextSyncCheck = 0;
 #endif
@@ -4781,8 +4853,11 @@ void Com_Frame( qboolean noDelay ) {
 			// overriding com_maxfps (the unfocused cap above still
 			// wins when unfocused). Re-queried once per second, so
 			// moving the window to another monitor or changing the
-			// desktop mode applies without a restart.
-			if ( com_fpsSync->integer && ( gw_active || com_maxfpsUnfocused->integer <= 0 ) ) {
+			// desktop mode applies without a restart. Skipped while
+			// V-Sync (r_swapInterval 1) already paces frames to the
+			// refresh rate: two independent pacers at the same rate
+			// drift against each other and drop whole refresh slots.
+			if ( com_fpsSync->integer && Cvar_VariableIntegerValue( "r_swapInterval" ) != 1 && ( gw_active || com_maxfpsUnfocused->integer <= 0 ) ) {
 				if ( com_frameTime >= nextSyncCheck ) {
 					int rr = Sys_DisplayRefreshRate();
 					if ( rr > 0 ) {
@@ -4801,6 +4876,10 @@ void Com_Frame( qboolean noDelay ) {
 				// alternate between floor and ceil intervals with
 				// a Bresenham accumulator to hit the requested
 				// framerate exactly on average
+				if ( fps != lastFps ) {
+					fpsAcc = 0;	// accumulator is only valid for one fps value
+					lastFps = fps;
+				}
 				minMsec = 1000 / fps;
 				fpsAcc += 1000 % fps;
 				if ( fpsAcc >= fps ) {
@@ -4809,6 +4888,7 @@ void Com_Frame( qboolean noDelay ) {
 				}
 			} else {
 				fpsAcc = 0;
+				lastFps = 0;
 				minMsec = 1;
 			}
 
@@ -4974,8 +5054,8 @@ void Com_Frame( qboolean noDelay ) {
 		sv -= time_game;
 		cl -= time_frontend + time_backend;
 
-		Com_Printf ("frame:%i all:%3i sv:%3i ev:%3i cl:%3i gm:%3i rf:%3i bk:%3i\n",
-					 com_frameNumber, all, sv, ev, cl, time_game, time_frontend, time_backend );
+		Com_Printf ("frame:%i all:%3i sv:%3i ev:%3i cl:%3i gm:%3i rf:%3i bk:%3i ph:%i\n",
+					 com_frameNumber, all, sv, ev, cl, time_game, time_frontend, time_backend, Com_PhysicsFPS() );
 	}
 
 	//
