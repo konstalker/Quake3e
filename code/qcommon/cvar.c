@@ -1334,13 +1334,96 @@ static void Cvar_Func_f( void ) {
 
 /*
 ============
+Cvar_SnapshotDefaults
+
+Records the effective default value of every cvar that exists at
+call time. This is taken right after default.cfg and the custom
+default config have been executed (see Com_ExecuteCfg), i.e. it is
+the value a cvar has before q3config.cfg/autoexec.cfg and before
+any user interaction. Cvar_WriteVariables() with diffOnly set
+compares against this snapshot instead of the hardcoded
+resetString, so q3config.cfg only stores variables that differ
+from the effective defaults.
+
+Variables registered after the snapshot was taken (most engine
+cvars are registered in CL_Init(), after Com_ExecuteCfg()) have
+no snapshot entry unless default.cfg/custom config created them
+via seta. For those, resetString is the effective default.
+============
+*/
+typedef struct cvarDefault_s {
+	char	*name;
+	char	*value;
+	struct cvarDefault_s	*next;
+} cvarDefault_t;
+
+static cvarDefault_t	*cvar_defaults = NULL;
+
+static void Cvar_ClearDefaults( void ) {
+	cvarDefault_t	*d, *next;
+
+	for ( d = cvar_defaults; d; d = next ) {
+		next = d->next;
+		Z_Free( d->name );
+		Z_Free( d->value );
+		Z_Free( d );
+	}
+	cvar_defaults = NULL;
+}
+
+void Cvar_SnapshotDefaults( void ) {
+	cvar_t	*var;
+
+	Cvar_ClearDefaults();
+
+	for ( var = cvar_vars; var; var = var->next ) {
+		cvarDefault_t	*d;
+		const char	*value;
+
+		if ( !var->name )
+			continue;
+
+		value = var->latchedString ? var->latchedString : var->string;
+		if ( !value )
+			value = "";
+
+		d = Z_Malloc( sizeof( *d ) );
+		d->name = FS_CopyString( var->name );
+		d->value = FS_CopyString( value );
+		d->next = cvar_defaults;
+		cvar_defaults = d;
+	}
+}
+
+static const char *Cvar_FindDefault( const char *name ) {
+	cvarDefault_t	*d;
+
+	for ( d = cvar_defaults; d; d = d->next ) {
+		if ( !Q_stricmp( d->name, name ) )
+			return d->value;
+	}
+	return NULL;
+}
+
+
+/*
+============
 Cvar_WriteVariables
 
 Appends lines containing "set variable value" for all variables
 with the archive flag set to qtrue.
+
+If diffOnly is set (used for q3config.cfg), only variables whose
+value differs from the effective default are written. The
+effective default is the snapshot taken by Cvar_SnapshotDefaults()
+after default.cfg + custom default config; variables without a
+snapshot entry fall back to their hardcoded resetString, except
+user-created variables (created by q3config.cfg/autoexec.cfg or
+the console after the snapshot), which are always written so
+they are not lost.
 ============
 */
-void Cvar_WriteVariables( fileHandle_t f )
+void Cvar_WriteVariables( fileHandle_t f, qboolean diffOnly )
 {
 	cvar_t	*var;
 	char	buffer[MAX_CMD_LINE];
@@ -1365,7 +1448,20 @@ void Cvar_WriteVariables( fileHandle_t f )
 					value == var->latchedString ? "latched " : "", var->name );
 				continue;
 			}
-			if ( (var->flags & CVAR_NODEFAULT) && !strcmp( value, var->resetString ) ) {
+			if ( diffOnly ) {
+				const char	*def = Cvar_FindDefault( var->name );
+
+				if ( def ) {
+					if ( !strcmp( value, def ) )
+						continue;
+				} else if ( !( var->flags & CVAR_USER_CREATED ) ) {
+					// registered after the snapshot and not set by
+					// default.cfg/custom config: hardcoded default applies
+					if ( !strcmp( value, var->resetString ) )
+						continue;
+				}
+				// user-created after the snapshot: always write
+			} else if ( (var->flags & CVAR_NODEFAULT) && !strcmp( value, var->resetString ) ) {
 				continue;
 			}
 			len = Com_sprintf( buffer, sizeof( buffer ), "seta %s \"%s\"" Q_NEWLINE, var->name, value );

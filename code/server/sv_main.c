@@ -1378,14 +1378,29 @@ void SV_Frame( int msec ) {
 
 	if (com_dedicated->integer) SV_BotFrame (sv.time);
 
-	// run the game simulation in chunks
-	while ( sv.timeResidual >= frameMsec ) {
-		sv.timeResidual -= frameMsec;
-		svs.time += frameMsec;
-		sv.time += frameMsec;
+	// run the game simulation in fixed-size chunks, independent
+	// of how often SV_Frame() is called (render framerate):
+	// accumulated real time is consumed in frameMsec steps.
+	// Cap the catch-up per call and drop the excess after extreme
+	// hitches, to avoid a spiral of death where simulating the
+	// backlog takes longer than the backlog itself.
+	{
+		const int	maxSimMsec = 500;
+		int			simulated = 0;
 
-		// let everything in the world think and move
-		VM_Call( gvm, 1, GAME_RUN_FRAME, sv.time );
+		while ( sv.timeResidual >= frameMsec ) {
+			if ( simulated >= maxSimMsec ) {
+				sv.timeResidual = 0;
+				break;
+			}
+			sv.timeResidual -= frameMsec;
+			simulated += frameMsec;
+			svs.time += frameMsec;
+			sv.time += frameMsec;
+
+			// let everything in the world think and move
+			VM_Call( gvm, 1, GAME_RUN_FRAME, sv.time );
+		}
 	}
 
 	if ( com_speeds->integer ) {

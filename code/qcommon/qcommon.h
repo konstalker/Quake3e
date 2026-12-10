@@ -628,9 +628,15 @@ qboolean Cvar_Command( void );
 // command.  Returns true if the command was a variable reference that
 // was handled. (print or change)
 
-void 	Cvar_WriteVariables( fileHandle_t f );
+void 	Cvar_WriteVariables( fileHandle_t f, qboolean diffOnly );
 // writes lines containing "set variable value" for all variables
-// with the archive flag set to true.
+// with the archive flag set to true. If diffOnly is set, only
+// variables differing from the effective default (see below) are
+// written; this is used for q3config.cfg.
+
+void	Cvar_SnapshotDefaults( void );
+// records effective default cvar values after default.cfg and the
+// custom default config have been executed, before q3config.cfg
 
 void	Cvar_Init( void );
 

@@ -49,7 +49,9 @@ USE_OPENGL_API   = 1
 USE_VULKAN_API   = 1
 USE_RENDERER_DLOPEN = 1
 
-# valid options: opengl, vulkan, opengl2
+# valid options: opengl, vulkan, opengl2, both
+# "both" builds two static clients in a single pass: $(CNAME)-opengl and
+# $(CNAME)-vulkan (implies USE_RENDERER_DLOPEN=0)
 RENDERER_DEFAULT = opengl
 
 CNAME            = quake3e
@@ -172,6 +174,19 @@ endif
 
 ifndef USE_SYSTEM_VORBIS
   USE_SYSTEM_VORBIS=1
+endif
+
+# RENDERER_DEFAULT=both: build two static clients (OpenGL + Vulkan) in one
+# pass. Common client objects are compiled once with both APIs enabled and
+# linked separately with each renderer, so no clean rebuild is needed.
+ifeq ($(RENDERER_DEFAULT),both)
+  DUAL_CLIENTS = 1
+  override USE_RENDERER_DLOPEN = 0
+  override USE_OPENGL = 1
+  override USE_OPENGL2 = 0
+  override USE_VULKAN = 1
+  override USE_OPENGL_API = 1
+  override USE_VULKAN_API = 1
 endif
 
 ifeq ($(USE_RENDERER_DLOPEN),0)
@@ -637,6 +652,8 @@ endif # !MINGW
 
 
 TARGET_CLIENT = $(CNAME)$(ARCHEXT)$(BINEXT)
+TARGET_CLIENT_GL = $(CNAME)-opengl$(ARCHEXT)$(BINEXT)
+TARGET_CLIENT_VK = $(CNAME)-vulkan$(ARCHEXT)$(BINEXT)
 
 TARGET_REND1 = $(RENDERER_PREFIX)_opengl_$(SHLIBNAME)
 TARGET_REND2 = $(RENDERER_PREFIX)_opengl2_$(SHLIBNAME)
@@ -653,16 +670,21 @@ ifneq ($(BUILD_SERVER),0)
 endif
 
 ifneq ($(BUILD_CLIENT),0)
-  TARGETS += $(B)/$(TARGET_CLIENT)
-  ifneq ($(USE_RENDERER_DLOPEN),0)
-    ifeq ($(USE_OPENGL),1)
-      TARGETS += $(B)/$(TARGET_REND1)
-    endif
-    ifeq ($(USE_OPENGL2),1)
-      TARGETS += $(B)/$(TARGET_REND2)
-    endif
-    ifeq ($(USE_VULKAN),1)
-      TARGETS += $(B)/$(TARGET_RENDV)
+  ifeq ($(DUAL_CLIENTS),1)
+    TARGETS += $(B)/$(TARGET_CLIENT_GL)
+    TARGETS += $(B)/$(TARGET_CLIENT_VK)
+  else
+    TARGETS += $(B)/$(TARGET_CLIENT)
+    ifneq ($(USE_RENDERER_DLOPEN),0)
+      ifeq ($(USE_OPENGL),1)
+        TARGETS += $(B)/$(TARGET_REND1)
+      endif
+      ifeq ($(USE_OPENGL2),1)
+        TARGETS += $(B)/$(TARGET_REND2)
+      endif
+      ifeq ($(USE_VULKAN),1)
+        TARGETS += $(B)/$(TARGET_RENDV)
+      endif
     endif
   endif
 endif
@@ -739,6 +761,13 @@ debug:
 
 release:
 	@$(MAKE) targets B=$(BR) CFLAGS="$(CFLAGS) $(RELEASE_CFLAGS)" V=$(V)
+
+# build both static clients (OpenGL + Vulkan) in a single pass
+dual:
+	@$(MAKE) release USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=both
+
+dual-debug:
+	@$(MAKE) debug USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=both
 
 define ADD_COPY_TARGET
 TARGETS += $2
@@ -1154,6 +1183,7 @@ ifeq ($(USE_OGG_VORBIS),1)
 endif
 
 ifneq ($(USE_RENDERER_DLOPEN),1)
+ifneq ($(DUAL_CLIENTS),1)
   ifeq ($(USE_VULKAN),1)
     Q3OBJ += $(Q3RENDVOBJ)
   else
@@ -1164,6 +1194,7 @@ ifneq ($(USE_RENDERER_DLOPEN),1)
       Q3OBJ += $(Q3REND1OBJ)
     endif
   endif
+endif
 endif
 
 ifeq ($(ARCH),x86)
@@ -1276,9 +1307,19 @@ endif # !MINGW
 
 # client binary
 
+ifeq ($(DUAL_CLIENTS),1)
+$(B)/$(TARGET_CLIENT_GL): $(Q3OBJ) $(Q3REND1OBJ)
+	$(echo_cmd) "LD $@"
+	$(Q)$(CC) -o $@ $(Q3OBJ) $(Q3REND1OBJ) $(CLIENT_LDFLAGS) $(LDFLAGS)
+
+$(B)/$(TARGET_CLIENT_VK): $(Q3OBJ) $(Q3RENDVOBJ)
+	$(echo_cmd) "LD $@"
+	$(Q)$(CC) -o $@ $(Q3OBJ) $(Q3RENDVOBJ) $(CLIENT_LDFLAGS) $(LDFLAGS)
+else
 $(B)/$(TARGET_CLIENT): $(Q3OBJ)
 	$(echo_cmd) "LD $@"
 	$(Q)$(CC) -o $@ $(Q3OBJ) $(CLIENT_LDFLAGS) $(LDFLAGS)
+endif
 
 # modular renderers
 
@@ -1551,5 +1592,5 @@ ifneq ($(strip $(D_FILES)),)
 endif
 
 .PHONY: all clean clean2 clean-debug clean-release copyfiles \
-	debug default dist distclean makedirs release \
+	debug default dist distclean dual dual-debug makedirs release \
 	targets tools toolsclean

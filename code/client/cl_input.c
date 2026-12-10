@@ -23,8 +23,42 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "client.h"
 
-static unsigned frame_msec;
-static int old_com_frameTime;
+/*
+Fixed-timestep usercmd generation (FPS-independent input/physics):
+usercmds are not generated per rendered frame anymore. Instead,
+real elapsed time (com_frameTime domain) is accumulated and one
+usercmd is emitted per fixed cl_cmdMsec window, however many
+render frames happen in between. Each cmd covers exactly one
+window [curWindowStart, curWindowEnd), key down fractions are
+computed from absolute key event timestamps over that window,
+and cmd->serverTime advances by exactly cl_cmdMsec per cmd, so
+the pmove step on the server is constant regardless of the
+render framerate. At most CL_CMD_MAX_CATCHUP_MSEC of backlog is
+simulated per CL_Frame; older time is dropped to avoid bursts
+of stale commands after hitches/pauses.
+*/
+#define CL_CMD_DEFAULT_MSEC	8
+#define CL_CMD_MAX_CATCHUP_MSEC	200
+#define CL_CMD_MAX_PER_FRAME	32
+
+static cvar_t	*cl_cmdMsec;
+
+static int	cmdTime;			// end of last emitted cmd window (com_frameTime)
+static int	curWindowStart;
+static int	curWindowEnd;
+static int	lastCmdServerTime;	// last stamped cmd->serverTime, 0 = none
+static int	currentCmdServerTime;
+static int	lastMouseTime;		// com_frameTime of last mouse consumption
+
+static int CL_CmdMsec( void ) {
+	int	v = cl_cmdMsec ? cl_cmdMsec->integer : CL_CMD_DEFAULT_MSEC;
+
+	if ( v < 1 )
+		v = 1;
+	if ( v > 100 )
+		v = 100;
+	return v;
+}
 
 /*
 ===============================================================================
@@ -46,12 +80,19 @@ at the same time.
 ===============================================================================
 */
 
+#define KBUTTON_MAX_INTERVALS	8
+
 typedef struct {
 	int			down[2];		// key nums holding it down
-	unsigned	downtime;		// msec timestamp
-	unsigned	msec;			// msec down this frame if both a down and up happened
+	unsigned	downtime;		// msec timestamp of current down
+	unsigned	msec;			// legacy lump: msec down from events without
+							// timestamps, or when the interval queue is full
 	qboolean	active;			// current state
 	qboolean	wasPressed;		// set when down, not cleared when up
+	unsigned	intervalStart[KBUTTON_MAX_INTERVALS];
+	unsigned	intervalEnd[KBUTTON_MAX_INTERVALS];
+	int			intervalCount;	// completed [start,end) down intervals not
+							// yet consumed by a cmd window, oldest first
 } kbutton_t;
 
 static kbutton_t in_left, in_right, in_forward, in_back;
@@ -170,16 +211,23 @@ static void IN_KeyUp( kbutton_t *b ) {
 
 	b->active = qfalse;
 
-	// save timestamp for partial frame summing
+	// save the completed down interval with absolute timestamps,
+	// so CL_KeyState() can attribute it to the fixed cmd window(s)
+	// it overlaps, independent of the render framerate
 	c = Cmd_Argv(2);
 	uptime = atoi(c);
-	if ( uptime ) {
-		b->msec += uptime - b->downtime;
+	if ( uptime && b->downtime && uptime > b->downtime ) {
+		if ( b->intervalCount < KBUTTON_MAX_INTERVALS ) {
+			b->intervalStart[b->intervalCount] = b->downtime;
+			b->intervalEnd[b->intervalCount] = uptime;
+			b->intervalCount++;
+		} else {
+			b->msec += uptime - b->downtime;
+		}
 	} else {
-		b->msec += frame_msec / 2;
+		// no usable timestamps (typed at console): legacy approximation
+		b->msec += CL_CmdMsec() / 2;
 	}
-
-	b->active = qfalse;
 }
 
 
@@ -187,33 +235,60 @@ static void IN_KeyUp( kbutton_t *b ) {
 ===============
 CL_KeyState
 
-Returns the fraction of the frame that the key was down
+Returns the fraction of the current fixed cmd window
+[curWindowStart, curWindowEnd) that the key was down, computed
+from absolute key event timestamps. Completed down intervals
+that extend past the window are kept (trimmed) for the next
+window, so splitting time into fixed windows is lossless
+regardless of how many windows are emitted per rendered frame.
 ===============
 */
 static float CL_KeyState( kbutton_t *key ) {
-	float		val;
-	int			msec;
+	float	val;
+	int		msec = 0;
 
-	msec = key->msec;
-	key->msec = 0;
+	while ( key->intervalCount > 0 ) {
+		unsigned	s = key->intervalStart[0];
+		unsigned	e = key->intervalEnd[0];
+		int		overlapStart, overlapEnd;
+
+		if ( (int)s >= curWindowEnd ) {
+			break;	// starts in a future window
+		}
+		overlapStart = (int)s > curWindowStart ? (int)s : curWindowStart;
+		overlapEnd = (int)e < curWindowEnd ? (int)e : curWindowEnd;
+		if ( overlapEnd > overlapStart ) {
+			msec += overlapEnd - overlapStart;
+		}
+		if ( (int)e <= curWindowEnd ) {
+			// fully consumed: pop the oldest interval
+			int	i;
+			for ( i = 1; i < key->intervalCount; i++ ) {
+				key->intervalStart[i-1] = key->intervalStart[i];
+				key->intervalEnd[i-1] = key->intervalEnd[i];
+			}
+			key->intervalCount--;
+		} else {
+			// extends into the next window: keep the remainder
+			key->intervalStart[0] = curWindowEnd;
+			break;
+		}
+	}
 
 	if ( key->active ) {
 		// still down
 		if ( !key->downtime ) {
-			msec = com_frameTime;
-		} else {
-			msec += com_frameTime - key->downtime;
+			msec += CL_CmdMsec();	// manual console down: whole window
+		} else if ( (int)key->downtime < curWindowEnd ) {
+			int	s = (int)key->downtime > curWindowStart ? (int)key->downtime : curWindowStart;
+			msec += curWindowEnd - s;
 		}
-		key->downtime = com_frameTime;
 	}
 
-#if 0
-	if (msec) {
-		Com_Printf ("%i ", msec);
-	}
-#endif
+	msec += key->msec;
+	key->msec = 0;
 
-	val = (float)msec / frame_msec;
+	val = (float)msec / CL_CmdMsec();
 	if ( val < 0 ) {
 		val = 0;
 	}
@@ -222,6 +297,32 @@ static float CL_KeyState( kbutton_t *key ) {
 	}
 
 	return val;
+}
+
+
+static void CL_ClearButtonIntervals( kbutton_t *b ) {
+	b->intervalCount = 0;
+	b->msec = 0;
+}
+
+static void CL_ClearAllKeyIntervals( void ) {
+	int	i;
+
+	CL_ClearButtonIntervals( &in_left );
+	CL_ClearButtonIntervals( &in_right );
+	CL_ClearButtonIntervals( &in_forward );
+	CL_ClearButtonIntervals( &in_back );
+	CL_ClearButtonIntervals( &in_lookup );
+	CL_ClearButtonIntervals( &in_lookdown );
+	CL_ClearButtonIntervals( &in_moveleft );
+	CL_ClearButtonIntervals( &in_moveright );
+	CL_ClearButtonIntervals( &in_strafe );
+	CL_ClearButtonIntervals( &in_speed );
+	CL_ClearButtonIntervals( &in_up );
+	CL_ClearButtonIntervals( &in_down );
+	for ( i = 0; i < ARRAY_LEN( in_buttons ); i++ ) {
+		CL_ClearButtonIntervals( &in_buttons[i] );
+	}
 }
 
 
@@ -298,10 +399,11 @@ Moves the local angle positions
 static void CL_AdjustAngles( void ) {
 	float	speed;
 
+	// fixed cmd window, scaled by timescale like the old frametime
+	// was, but independent of the render framerate
+	speed = 0.001f * CL_CmdMsec() * com_timescale->value;
 	if ( in_speed.active ) {
-		speed = 0.001 * cls.frametime * cl_anglespeedkey->value;
-	} else {
-		speed = 0.001 * cls.frametime;
+		speed *= cl_anglespeedkey->value;
 	}
 
 	if ( !in_strafe.active ) {
@@ -411,10 +513,9 @@ static void CL_JoystickMove( usercmd_t *cmd ) {
 		cmd->buttons |= BUTTON_WALKING;
 	}
 
+	anglespeed = 0.001f * CL_CmdMsec() * com_timescale->value;
 	if ( in_speed.active ) {
-		anglespeed = 0.001 * cls.frametime * cl_anglespeedkey->value;
-	} else {
-		anglespeed = 0.001 * cls.frametime;
+		anglespeed *= cl_anglespeedkey->value;
 	}
 
 	if ( !in_strafe.active ) {
@@ -441,6 +542,16 @@ CL_MouseMove
 static void CL_MouseMove( usercmd_t *cmd )
 {
 	float mx, my;
+	int accumMsec;
+
+	// time over which the accumulated mouse delta was collected;
+	// used as the acceleration rate denominator instead of the
+	// render frame duration, so accel does not depend on FPS
+	accumMsec = com_frameTime - lastMouseTime;
+	lastMouseTime = com_frameTime;
+	if ( accumMsec < 1 ) {
+		accumMsec = 1;
+	}
 
 	// allow mouse smoothing
 	if (m_filter->integer)
@@ -468,7 +579,7 @@ static void CL_MouseMove( usercmd_t *cmd )
 			float accelSensitivity;
 			float rate;
 
-			rate = sqrt(mx * mx + my * my) / (float) frame_msec;
+			rate = sqrt(mx * mx + my * my) / (float) accumMsec;
 
 			accelSensitivity = cl_sensitivity->value + rate * cl_mouseAccel->value;
 			mx *= accelSensitivity;
@@ -494,8 +605,8 @@ static void CL_MouseMove( usercmd_t *cmd )
 			// cl_mouseAccelOffset is the rate for which the acceleration will have doubled the non accelerated amplification
 			// NOTE: decouple the config cvars for independent acceleration setup along X and Y?
 
-			rate[0] = fabsf( mx ) / (float) frame_msec;
-			rate[1] = fabsf( my ) / (float) frame_msec;
+			rate[0] = fabsf( mx ) / (float) accumMsec;
+			rate[1] = fabsf( my ) / (float) accumMsec;
 			power[0] = powf( rate[0] / offset, cl_mouseAccel->value );
 			power[1] = powf( rate[1] / offset, cl_mouseAccel->value );
 
@@ -573,8 +684,10 @@ static void CL_FinishMove( usercmd_t *cmd ) {
 	cmd->weapon = cl.cgameUserCmdValue;
 
 	// send the current server time so the amount of movement
-	// can be determined without allowing cheating
-	cmd->serverTime = cl.serverTime;
+	// can be determined without allowing cheating; this is the
+	// fixed-step stamp computed in CL_CreateNewCommands(), which
+	// advances by exactly cl_cmdMsec per cmd
+	cmd->serverTime = currentCmdServerTime ? currentCmdServerTime : cl.serverTime;
 
 	for (i=0 ; i<3 ; i++) {
 		cmd->angles[i] = ANGLE2SHORT(cl.viewangles[i]);
@@ -634,39 +747,86 @@ static usercmd_t CL_CreateCmd( void ) {
 
 /*
 =================
+CL_NextCmdServerTime
+
+Returns the serverTime stamp for the next fixed-step cmd.
+Stamps advance by exactly step msec per cmd (so the server
+pmove step is constant at any render framerate), resyncing
+forward to the interpolated cl.serverTime estimate when it
+jumps ahead (new snapshot, lag spike). A large backward jump
+means a new level/connection: resync to the estimate.
+=================
+*/
+static int CL_NextCmdServerTime( int step ) {
+	int	target = cl.serverTime;
+
+	if ( !lastCmdServerTime || target < lastCmdServerTime - 1000 ) {
+		lastCmdServerTime = target;
+		return target;
+	}
+	if ( target > lastCmdServerTime + step ) {
+		lastCmdServerTime = target - step;
+	}
+	lastCmdServerTime += step;
+	return lastCmdServerTime;
+}
+
+
+/*
+=================
 CL_CreateNewCommands
 
-Create a new usercmd_t structure for this frame
+Generate usercmds for all complete fixed-size time windows
+that have elapsed since the last call, regardless of how many
+frames were rendered in between. This decouples input sampling
+and movement physics from the render framerate: at 1000fps most
+calls emit no cmd, at 10fps several cmds are emitted at once,
+but every cmd always covers exactly cl_cmdMsec of game time.
 =================
 */
 static void CL_CreateNewCommands( void ) {
-	int			cmdNum;
+	int	step, count;
 
-	// no need to create usercmds until we have a gamestate
+	// no need to create usercmds until we have a gamestate;
+	// drop elapsed time and pending input while disconnected,
+	// so reconnecting does not produce a burst of stale cmds
 	if ( cls.state < CA_PRIMED ) {
+		cmdTime = com_frameTime;
+		lastCmdServerTime = 0;
+		lastMouseTime = com_frameTime;
+		CL_ClearAllKeyIntervals();
 		return;
 	}
 
-	frame_msec = com_frameTime - old_com_frameTime;
+	step = CL_CmdMsec();
 
-	// if running over 1000fps, act as if each frame is 1ms
-	// prevents divisions by zero
-	if ( frame_msec < 1 ) {
-		frame_msec = 1;
+	if ( !cmdTime ) {
+		cmdTime = com_frameTime;
+		lastMouseTime = com_frameTime;
 	}
 
-	// if running less than 5fps, truncate the extra time to prevent
-	// unexpected moves after a hitch
-	if ( frame_msec > 200 ) {
-		frame_msec = 200;
+	// cap catch-up after hitches/pauses: simulate at most
+	// CL_CMD_MAX_CATCHUP_MSEC of backlog, drop the rest
+	if ( com_frameTime - cmdTime > CL_CMD_MAX_CATCHUP_MSEC + step ) {
+		cmdTime = com_frameTime - CL_CMD_MAX_CATCHUP_MSEC;
 	}
-	old_com_frameTime = com_frameTime;
 
+	count = 0;
+	while ( cmdTime + step <= com_frameTime && count < CL_CMD_MAX_PER_FRAME ) {
+		curWindowStart = cmdTime;
+		curWindowEnd = cmdTime + step;
+		currentCmdServerTime = CL_NextCmdServerTime( step );
 
-	// generate a command for this frame
-	cl.cmdNumber++;
-	cmdNum = cl.cmdNumber & CMD_MASK;
-	cl.cmds[cmdNum] = CL_CreateCmd();
+		cl.cmdNumber++;
+		cl.cmds[cl.cmdNumber & CMD_MASK] = CL_CreateCmd();
+
+		cmdTime = curWindowEnd;
+		count++;
+	}
+
+	if ( count == CL_CMD_MAX_PER_FRAME && cmdTime + step <= com_frameTime ) {
+		cmdTime = com_frameTime;	// drop remaining stale time
+	}
 }
 
 
@@ -975,6 +1135,10 @@ void CL_InitInput( void ) {
 	Cvar_SetDescription( cl_pitchspeed, "Up and down pitching speed using keys (+lookup and +lookdown)." );
 	cl_anglespeedkey = Cvar_Get( "cl_anglespeedkey", "1.5", 0 );
 	Cvar_SetDescription( cl_anglespeedkey, "Set the speed that the direction keys (not mouse) change the view angle." );
+
+	cl_cmdMsec = Cvar_Get ("cl_cmdMsec", "8", CVAR_ARCHIVE_ND );
+	Cvar_CheckRange( cl_cmdMsec, "4", "50", CV_INTEGER );
+	Cvar_SetDescription( cl_cmdMsec, "Fixed timestep (msec) for generating usercmds and sampling keys/mouse, independent of the render framerate. Lower values give finer physics steps but more commands to send." );
 
 	cl_maxpackets = Cvar_Get ("cl_maxpackets", "125", CVAR_ARCHIVE );
 	Cvar_CheckRange( cl_maxpackets, "15", "125", CV_INTEGER );

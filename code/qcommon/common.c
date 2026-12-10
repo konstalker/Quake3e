@@ -89,7 +89,8 @@ cvar_t	*com_affinityMask;
 static cvar_t *com_logfile;		// 1 = buffer log, 2 = flush after each print
 static cvar_t *com_showtrace;
 cvar_t	*com_version;
-static cvar_t *com_buildScript;	// for automated data building scripts
+static cvar_t *com_buildScript;
+static cvar_t	*com_customDefaultCfg;	// for automated data building scripts
 
 #ifndef DEDICATED
 static cvar_t	*com_introPlayed;
@@ -3124,15 +3125,102 @@ static void Com_Crash_f( void ) {
 
 /*
 ==================
+Com_CustomDefaultCfgName
+
+Returns the validated file name of the custom default config
+(the com_customDefaultCfg cvar), or NULL if it must not be
+executed. Any file may be used as the custom default config
+except q3config.cfg/q3config_server.cfg and autoexec.cfg:
+those keep their fixed places in the startup order and must
+not be executed twice (or at the wrong point) via this cvar.
+The .cfg extension is added if missing, mirroring Cmd_Exec_f.
+==================
+*/
+static const char *Com_CustomDefaultCfgName( char *buffer, int buffersize ) {
+	const char	*name, *base;
+	const char	*p;
+
+	if ( !com_customDefaultCfg || !com_customDefaultCfg->string[0] ) {
+		return NULL;
+	}
+	name = com_customDefaultCfg->string;
+
+	// must be a single exec-able token: no whitespace, quotes or separators
+	for ( p = name; *p; p++ ) {
+		if ( *p <= ' ' || *p == '"' || *p == ';' || *p == '%' ) {
+			Com_Printf( S_COLOR_YELLOW "Ignoring invalid com_customDefaultCfg \"%s\"\n", name );
+			return NULL;
+		}
+	}
+
+	Q_strncpyz( buffer, name, buffersize );
+	COM_DefaultExtension( buffer, buffersize, ".cfg" );
+
+	// compare the base name, so "subdir/q3config.cfg" is rejected too
+	base = buffer;
+	for ( p = buffer; *p; p++ ) {
+		if ( *p == '/' || *p == '\\' ) {
+			base = p + 1;
+		}
+	}
+	if ( !Q_stricmp( base, Q3CONFIG_CFG )
+		|| !Q_stricmp( base, "q3config.cfg" )
+		|| !Q_stricmp( base, "q3config_server.cfg" )
+		|| !Q_stricmp( base, "autoexec.cfg" ) ) {
+		Com_Printf( S_COLOR_YELLOW "Ignoring com_customDefaultCfg \"%s\": "
+			"q3config.cfg and autoexec.cfg cannot be used as custom default config\n", name );
+		return NULL;
+	}
+
+	return buffer;
+}
+
+
+/*
+==================
 Com_ExecuteCfg
 
-For controlling environment variables
+Startup config order:
+  default.cfg -> custom default config (com_customDefaultCfg,
+  "custom_default.cfg" by default) -> q3config.cfg -> autoexec.cfg
+
+The custom default config is part of the default layer, so it
+runs even in safe mode (like default.cfg); q3config.cfg and
+autoexec.cfg are skipped in safe mode, as before.
+
+Right after default.cfg + custom default config, and before
+q3config.cfg, a snapshot of the effective default cvar values
+is taken. Com_WriteConfiguration() then only writes variables
+that differ from this snapshot to q3config.cfg.
 ==================
 */
 static void Com_ExecuteCfg( void )
 {
+	char	customCfg[MAX_QPATH];
+	const char	*customName;
+
 	Cbuf_ExecuteText(EXEC_NOW, "exec default.cfg\n");
 	Cbuf_Execute(); // Always execute after exec to prevent text buffer overflowing
+
+	// custom default config, between default.cfg and q3config.cfg;
+	// only exec it if it exists, to avoid "couldn't exec" noise
+	// on every startup for users that don't have one
+	customName = Com_CustomDefaultCfgName( customCfg, sizeof( customCfg ) );
+	if ( customName ) {
+		int	len;
+
+		FS_BypassPure();
+		len = FS_ReadFile( customName, NULL );
+		FS_RestorePure();
+		if ( len > 0 ) {
+			Cbuf_ExecuteText(EXEC_NOW, va( "exec %s\n", customName ));
+			Cbuf_Execute();
+		}
+	}
+
+	// effective defaults are now established; snapshot them before
+	// q3config.cfg/autoexec.cfg and user changes can alter values
+	Cvar_SnapshotDefaults();
 
 	if (!Com_SafeMode())
 	{
@@ -3994,6 +4082,17 @@ void Com_Init( char *commandLine ) {
 	Cvar_Get( "sv_master2", "directory.ioquake3.org", CVAR_INIT );
 	Cvar_Get( "sv_master3", "master.maverickservers.com", CVAR_INIT );
 
+	// custom default config file, executed between default.cfg and
+	// q3config.cfg (see Com_ExecuteCfg). Settable on the command line
+	// (+set com_customDefaultCfg <file>), in default.cfg, or in the
+	// console (takes effect on the next game restart / launch).
+	// q3config.cfg and autoexec.cfg are rejected as values, see
+	// Com_CustomDefaultCfgName(). CVAR_PROTECTED keeps VMs/servers
+	// from redirecting it to an arbitrary file.
+	Com_StartupVariable( "com_customDefaultCfg" );
+	com_customDefaultCfg = Cvar_Get( "com_customDefaultCfg", "custom_default.cfg", CVAR_ARCHIVE | CVAR_PROTECTED );
+	Cvar_SetDescription( com_customDefaultCfg, "Custom default config file executed after default.cfg and before q3config.cfg. Any .cfg file except q3config.cfg and autoexec.cfg may be used. Set on the command line (+set com_customDefaultCfg <file>) for it to apply on every launch." );
+
 	com_protocol = Cvar_Get( "protocol", XSTRING( DEFAULT_PROTOCOL_VERSION ), 0 );
 	Cvar_SetDescription( com_protocol, "Specify network protocol version number, use -compat suffix for OpenArena compatibility.");
 	if ( Q_stristr( com_protocol->string, "-compat" ) > com_protocol->string ) {
@@ -4251,7 +4350,10 @@ static void Com_WriteConfigToFile( const char *filename ) {
 #ifndef DEDICATED
 	Key_WriteBindings( f );
 #endif
-	Cvar_WriteVariables( f );
+	// q3config.cfg only stores variables that differ from the
+	// effective defaults (default.cfg + custom default config);
+	// an explicit "writeconfig <file>" dumps all archived variables
+	Cvar_WriteVariables( f, !Q_stricmp( filename, Q3CONFIG_CFG ) );
 	FS_FCloseFile( f );
 }
 
@@ -4360,10 +4462,12 @@ static int Com_ModifyMsec( int msec ) {
 		// it would skew their view of the server's time temporarily
 		clampTime = 5000;
 	} else {
-		// for local single player gaming
-		// we may want to clamp the time to prevent players from
-		// flying off edges when something hitches.
-		clampTime = 200;
+		// for local single player gaming: do not clamp to a small
+		// value anymore, that made game time run slower than real
+		// time at low framerates (FPS-dependent physics). SV_Frame()
+		// caps how much game time is simulated per frame and drops
+		// the excess after extreme hitches instead.
+		clampTime = 5000;
 	}
 
 	if ( msec > clampTime ) {

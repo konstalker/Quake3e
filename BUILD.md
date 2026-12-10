@@ -139,10 +139,18 @@ Several Makefile options are available for linux/mingw/macos builds:
 
 `USE_RENDERER_DLOPEN=1` - do not link single renderer into client binary, compile all enabled renderers as dynamic libraries and allow to switch them on the fly via `\cl_renderer` cvar, enabled by default
 
-`RENDERER_DEFAULT=opengl` - set default value for `\cl_renderer` cvar or use selected renderer for static build for `USE_RENDERER_DLOPEN=0`, valid options are `opengl`, `opengl2`, `vulkan`
+`RENDERER_DEFAULT=opengl` - set default value for `\cl_renderer` cvar or use selected renderer for static build for `USE_RENDERER_DLOPEN=0`, valid options are `opengl`, `opengl2`, `vulkan`, `both`
+
+`RENDERER_DEFAULT=both` - build two static client executables in a single pass, `quake3e-opengl` and `quake3e-vulkan` (implies `USE_RENDERER_DLOPEN=0`, common objects are compiled once and linked with each renderer, no clean rebuild in between). The dedicated server (`quake3e.ded`) is still built as usual unless `BUILD_SERVER=0`
 
 `USE_SYSTEM_JPEG=0` - use current system JPEG library, disabled by default
 
 Example:
 
 `make BUILD_SERVER=0 USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=vulkan` - which means do not build dedicated binary, build client with single static vulkan renderer
+
+Build both static clients (OpenGL + Vulkan) at once:
+
+`make dual` - shorthand for `make release USE_RENDERER_DLOPEN=0 RENDERER_DEFAULT=both`, produces `quake3e-opengl$(ARCHEXT)` and `quake3e-vulkan$(ARCHEXT)` in the `build/release-<platform>-<arch>` directory (e.g. `quake3e-opengl.x64` / `quake3e-vulkan.x64` on linux x86_64, `quake3e-opengl.x64.exe` / `quake3e-vulkan.x64.exe` on windows mingw x86_64). With CMake use `-DRENDERER_DEFAULT=both`.
+
+`make install RENDERER_DEFAULT=both DESTDIR=<path_to_game_files>` installs both clients plus the dedicated server.

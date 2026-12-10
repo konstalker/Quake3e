@@ -1612,10 +1612,21 @@ Check if file should NOT be loaded from pk3 or pk3dir archives
 */
 static qboolean FS_BannedPakFile( const char *filename )
 {
+	const char	*customDefault;
+
 	if ( !strcmp( filename, "autoexec.cfg" ) || !strcmp( filename, Q3CONFIG_CFG ) )
 		return qtrue;
-	else
-		return qfalse;
+
+	// the custom default config is executed at startup just like
+	// autoexec.cfg, so it must not be loadable from a pk3 either;
+	// ban the default name as well as the currently configured one
+	if ( !Q_stricmp( filename, "custom_default.cfg" ) )
+		return qtrue;
+	customDefault = Cvar_VariableString( "com_customDefaultCfg" );
+	if ( customDefault[0] && !Q_stricmp( filename, customDefault ) )
+		return qtrue;
+
+	return qfalse;
 }
 
 
