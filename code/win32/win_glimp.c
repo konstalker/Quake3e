@@ -1334,6 +1334,25 @@ static qboolean GLW_StartOpenGL( void )
 
 
 /*
+** Sys_DisplayRefreshRate
+**
+** Returns the refresh rate (Hz) of the display the game window
+** is currently on, or 0 if unavailable.
+*/
+int Sys_DisplayRefreshRate( void )
+{
+	DEVMODE dm;
+
+	memset( &dm, 0, sizeof( dm ) );
+	dm.dmSize = sizeof( dm );
+	if ( EnumDisplaySettings( glw_state.displayName[0] ? glw_state.displayName : NULL, ENUM_CURRENT_SETTINGS, &dm ) ) {
+		return dm.dmDisplayFrequency;
+	}
+	return 0;
+}
+
+
+/*
 ** GLimp_Init
 **
 ** This is the platform specific OpenGL initialization function.  It

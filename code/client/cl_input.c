@@ -44,11 +44,14 @@ of stale commands after hitches/pauses.
 static cvar_t	*cl_cmdMsec;
 
 static int	cmdTime;			// end of last emitted cmd window (com_frameTime)
+static int	cmdNow;			// "now" for the current CL_CreateNewCommandsAt() call
 static int	curWindowStart;
 static int	curWindowEnd;
 static int	lastCmdServerTime;	// last stamped cmd->serverTime, 0 = none
 static int	currentCmdServerTime;
 static int	lastMouseTime;		// com_frameTime of last mouse consumption
+static int	packetAcc;			// fractional cl_maxpackets accumulator, in step*packets units
+static int	lastPacketCmdTime;	// cmdTime of last sent packet (download gate)
 
 static int CL_CmdMsec( void ) {
 	int	v = cl_cmdMsec ? cl_cmdMsec->integer : CL_CMD_DEFAULT_MSEC;
@@ -547,8 +550,8 @@ static void CL_MouseMove( usercmd_t *cmd )
 	// time over which the accumulated mouse delta was collected;
 	// used as the acceleration rate denominator instead of the
 	// render frame duration, so accel does not depend on FPS
-	accumMsec = com_frameTime - lastMouseTime;
-	lastMouseTime = com_frameTime;
+	accumMsec = cmdNow - lastMouseTime;
+	lastMouseTime = cmdNow;
 	if ( accumMsec < 1 ) {
 		accumMsec = 1;
 	}
@@ -774,26 +777,80 @@ static int CL_NextCmdServerTime( int step ) {
 
 /*
 =================
-CL_CreateNewCommands
+CL_PacketDue
+
+Decides, per emitted cmd step, whether a network packet should
+be sent now. Packet cadence is tied to the fixed cmd timestep
+(cl_cmdMsec) instead of the render framerate: packetAcc accrues
+step*cl_maxpackets per step and a packet is due every 1000 units,
+giving exactly cl_maxpackets packets per second on average
+(fractional, no integer-msec rounding). Loopback/LAN still send
+every step, downloads are still gated to at most one packet
+per 50ms of cmd time.
+=================
+*/
+static qboolean CL_PacketDue( int step ) {
+	// don't send anything if playing back a demo
+	if ( clc.demoplaying || cls.state == CA_CINEMATIC ) {
+		return qfalse;
+	}
+
+	// if we are downloading, we send no less than 50ms (of cmd time) between packets
+	if ( *clc.downloadTempName && cmdTime - lastPacketCmdTime < 50 ) {
+		return qfalse;
+	}
+
+	// send every step for loopbacks
+	if ( clc.netchan.remoteAddress.type == NA_LOOPBACK ) {
+		return qtrue;
+	}
+
+	// send every step for LAN
+	if ( cl_lanForcePackets->integer && clc.netchan.isLANAddress ) {
+		return qtrue;
+	}
+
+	packetAcc += step * cl_maxpackets->integer;
+	if ( packetAcc < 1000 ) {
+		return qfalse;
+	}
+	packetAcc -= 1000;
+	return qtrue;
+}
+
+
+/*
+=================
+CL_CreateNewCommandsAt
 
 Generate usercmds for all complete fixed-size time windows
 that have elapsed since the last call, regardless of how many
-frames were rendered in between. This decouples input sampling
-and movement physics from the render framerate: at 1000fps most
-calls emit no cmd, at 10fps several cmds are emitted at once,
-but every cmd always covers exactly cl_cmdMsec of game time.
+frames were rendered in between, and send a network packet
+whenever CL_PacketDue() fires for a step. This decouples input
+sampling, movement physics and packet sending from the render
+framerate: at 1000fps most calls emit no cmd, at 10fps several
+cmds (and due packets) are emitted at once, but every cmd
+always covers exactly cl_cmdMsec of game time.
+
+"now" is in the com_frameTime domain; CL_Frame passes
+com_frameTime, the Com_Frame wait-loop pump passes the current
+event time so network traffic is not quantized by renders.
 =================
 */
-static void CL_CreateNewCommands( void ) {
+static void CL_CreateNewCommandsAt( int now ) {
 	int	step, count;
+
+	cmdNow = now;
 
 	// no need to create usercmds until we have a gamestate;
 	// drop elapsed time and pending input while disconnected,
 	// so reconnecting does not produce a burst of stale cmds
 	if ( cls.state < CA_PRIMED ) {
-		cmdTime = com_frameTime;
+		cmdTime = now;
 		lastCmdServerTime = 0;
-		lastMouseTime = com_frameTime;
+		lastMouseTime = now;
+		packetAcc = 0;
+		lastPacketCmdTime = 0;
 		CL_ClearAllKeyIntervals();
 		return;
 	}
@@ -801,18 +858,18 @@ static void CL_CreateNewCommands( void ) {
 	step = CL_CmdMsec();
 
 	if ( !cmdTime ) {
-		cmdTime = com_frameTime;
-		lastMouseTime = com_frameTime;
+		cmdTime = now;
+		lastMouseTime = now;
 	}
 
 	// cap catch-up after hitches/pauses: simulate at most
 	// CL_CMD_MAX_CATCHUP_MSEC of backlog, drop the rest
-	if ( com_frameTime - cmdTime > CL_CMD_MAX_CATCHUP_MSEC + step ) {
-		cmdTime = com_frameTime - CL_CMD_MAX_CATCHUP_MSEC;
+	if ( now - cmdTime > CL_CMD_MAX_CATCHUP_MSEC + step ) {
+		cmdTime = now - CL_CMD_MAX_CATCHUP_MSEC;
 	}
 
 	count = 0;
-	while ( cmdTime + step <= com_frameTime && count < CL_CMD_MAX_PER_FRAME ) {
+	while ( cmdTime + step <= now && count < CL_CMD_MAX_PER_FRAME ) {
 		curWindowStart = cmdTime;
 		curWindowEnd = cmdTime + step;
 		currentCmdServerTime = CL_NextCmdServerTime( step );
@@ -822,10 +879,17 @@ static void CL_CreateNewCommands( void ) {
 
 		cmdTime = curWindowEnd;
 		count++;
+
+		// network traffic follows the fixed cmd timestep,
+		// not the render frame that happened to emit this cmd
+		if ( CL_PacketDue( step ) ) {
+			CL_WritePacket( 0 );
+			lastPacketCmdTime = cmdTime;
+		}
 	}
 
-	if ( count == CL_CMD_MAX_PER_FRAME && cmdTime + step <= com_frameTime ) {
-		cmdTime = com_frameTime;	// drop remaining stale time
+	if ( count == CL_CMD_MAX_PER_FRAME && cmdTime + step <= now ) {
+		cmdTime = now;	// drop remaining stale time
 	}
 }
 
@@ -834,11 +898,9 @@ static void CL_CreateNewCommands( void ) {
 =================
 CL_ReadyToSendPacket
 
-Returns qfalse if we are over the maxpackets limit
-and should choke back the bandwidth a bit by not sending
-a packet this frame.  All the commands will still get
-delivered in the next packet, but saving a header and
-getting more delta compression will reduce total bandwidth.
+Gameplay packet cadence is handled per cmd step in
+CL_PacketDue(); this realtime-based check remains only for
+the connecting handshake, where no cmd steps exist yet.
 =================
 */
 static qboolean CL_ReadyToSendPacket( void ) {
@@ -1020,12 +1082,18 @@ void CL_WritePacket( int repeat ) {
 
 /*
 =================
-CL_SendCmd
+CL_SendCmdAt
 
-Called every frame to builds and sends a command packet to the server.
+Builds fixed-step usercmds up to "now" and sends due packets
+(see CL_CreateNewCommandsAt/CL_PacketDue). Called from
+CL_Frame with com_frameTime and from the Com_Frame wait-loop
+pump with the current event time, so gameplay network traffic
+runs on the cl_cmdMsec cadence even between rendered frames.
+While connecting (no gamestate, hence no cmd steps) packets
+are still sent at the old realtime-based retransmit cadence.
 =================
 */
-void CL_SendCmd( void ) {
+void CL_SendCmdAt( int now ) {
 	// don't send any message if not connected
 	if ( cls.state < CA_CONNECTED ) {
 		return;
@@ -1037,17 +1105,25 @@ void CL_SendCmd( void ) {
 	}
 
 	// we create commands even if a demo is playing,
-	CL_CreateNewCommands();
+	CL_CreateNewCommandsAt( now );
 
-	// don't send a packet if the last packet was sent too recently
-	if ( !CL_ReadyToSendPacket() ) {
-		if ( cl_showSend->integer ) {
-			Com_Printf( ". " );
-		}
-		return;
+	// connecting handshake: no cmd steps yet, but reliable
+	// commands still need to go out periodically
+	if ( cls.state < CA_PRIMED && CL_ReadyToSendPacket() ) {
+		CL_WritePacket( 0 );
 	}
+}
 
-	CL_WritePacket( 0 );
+
+/*
+=================
+CL_SendCmd
+
+Called every frame to build and send command packets to the server.
+=================
+*/
+void CL_SendCmd( void ) {
+	CL_SendCmdAt( com_frameTime );
 }
 
 
@@ -1142,7 +1218,7 @@ void CL_InitInput( void ) {
 
 	cl_maxpackets = Cvar_Get ("cl_maxpackets", "125", CVAR_ARCHIVE );
 	Cvar_CheckRange( cl_maxpackets, "15", "125", CV_INTEGER );
-	Cvar_SetDescription( cl_maxpackets, "Set how many client packets are sent to the server per second, can't exceed \\com_maxFPS." );
+	Cvar_SetDescription( cl_maxpackets, "Set how many client packets are sent to the server per second. Packets are sent on the fixed cl_cmdMsec timestep, independent of the render framerate." );
 	cl_packetdup = Cvar_Get( "cl_packetdup", "1", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( cl_packetdup, "0", "5", CV_INTEGER );
 	Cvar_SetDescription( cl_packetdup, "Limits the number of previous client commands added in packet, helps in packet loss mitigation, increases client command packets size a bit." );

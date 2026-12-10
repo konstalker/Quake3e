@@ -1183,6 +1183,9 @@ qboolean CL_Disconnect( qboolean showMainMenu );
 void CL_ResetOldGame( void );
 void CL_Shutdown( const char *finalmsg, qboolean quit );
 void CL_Frame( int msec, int realMsec );
+void CL_SendCmdAt( int now );
+// builds fixed-step usercmds and sends due packets up to "now"
+// (com_frameTime domain); used by the Com_Frame wait-loop pump
 qboolean CL_GameCommand( void );
 void CL_KeyEvent (int key, qboolean down, unsigned time);
 
@@ -1365,6 +1368,9 @@ void Sys_EndProfiling( void );
 qboolean Sys_LowPhysicalMemory( void );
 
 int Sys_MonkeyShouldBeSpanked( void );
+
+int Sys_DisplayRefreshRate( void );
+// refresh rate (Hz) of the display the game window is on, 0 if unavailable
 
 void *Sys_LoadLibrary( const char *name );
 void *Sys_LoadFunction( void *handle, const char *name );

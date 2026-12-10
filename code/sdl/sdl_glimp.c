@@ -194,6 +194,36 @@ static SDL_HitTestResult SDL_HitTestFunc( SDL_Window *win, const SDL_Point *area
 
 /*
 ===============
+Sys_DisplayRefreshRate
+
+Returns the refresh rate (Hz) of the display the game window
+is currently on, or 0 if unavailable.
+===============
+*/
+int Sys_DisplayRefreshRate( void )
+{
+	SDL_DisplayMode mode;
+	int displayIndex = 0;
+
+	if ( SDL_window ) {
+		displayIndex = SDL_GetWindowDisplayIndex( SDL_window );
+		if ( displayIndex < 0 ) {
+			displayIndex = 0;
+		}
+	}
+
+	if ( SDL_GetCurrentDisplayMode( displayIndex, &mode ) == 0 && mode.refresh_rate > 0 ) {
+		return mode.refresh_rate;
+	}
+	if ( SDL_GetDesktopDisplayMode( displayIndex, &mode ) == 0 ) {
+		return mode.refresh_rate;
+	}
+	return 0;
+}
+
+
+/*
+===============
 GLimp_SetMode
 ===============
 */
@@ -451,6 +481,8 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 				config->vidWidth = mode.w;
 				config->vidHeight = mode.h;
 			}
+		} else {
+			config->displayFrequency = Sys_DisplayRefreshRate();
 		}
 
 #ifdef USE_VULKAN_API

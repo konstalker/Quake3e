@@ -1554,6 +1554,11 @@ int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qboolean vul
 			Com_Printf( "XFree86-VidModeExtension: Ignored on non-fullscreen\n" );
 	}
 
+	// record the actual display frequency for glconfig consumers
+	config->displayFrequency = Sys_DisplayRefreshRate();
+	if ( !config->displayFrequency )
+		config->displayFrequency = actualRate;
+
 	colorbits = r_colorbits->integer;
 
 	if ( colorbits == 0 || colorbits > 24 )
@@ -2150,6 +2155,20 @@ char *Sys_GetClipboardData( void )
 		}
 	}
 	return NULL;
+}
+
+
+/*
+=================
+Sys_DisplayRefreshRate
+
+Returns the refresh rate (Hz) of the monitor the game window
+is currently on (via RandR), or 0 if unavailable.
+=================
+*/
+int Sys_DisplayRefreshRate( void )
+{
+	return RandR_GetRefreshRate();
 }
 
 

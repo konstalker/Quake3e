@@ -140,6 +140,39 @@ static const XRRModeInfo* getModeInfo( const XRRScreenResources* sr, RRMode id )
 }
 
 
+int RandR_GetRefreshRate( void )
+{
+	XRRScreenResources *sr;
+	XRRCrtcInfo *crtc_info;
+	const XRRModeInfo *mode_info;
+	RRCrtc crtc;
+	int rate = 0;
+
+	if ( !glw_state.randr_ext || !dpy )
+		return 0;
+
+	crtc = current_monitor ? current_monitor->crtcn : desktop_monitor.crtcn;
+	if ( crtc == None )
+		return 0;
+
+	sr = _XRRGetScreenResources( dpy, DefaultRootWindow( dpy ) );
+	if ( !sr )
+		return 0;
+
+	crtc_info = _XRRGetCrtcInfo( dpy, sr, crtc );
+	if ( crtc_info )
+	{
+		mode_info = getModeInfo( sr, crtc_info->mode );
+		if ( mode_info )
+			rate = getRefreshRate( mode_info );
+		_XRRFreeCrtcInfo( crtc_info );
+	}
+	_XRRFreeScreenResources( sr );
+
+	return rate;
+}
+
+
 qboolean RandR_SetMode( int *width, int *height, int *rate )
 {
 	monitor_t *m = &desktop_monitor;

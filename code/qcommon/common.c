@@ -79,6 +79,7 @@ cvar_t	*com_protocol;
 qboolean com_protocolCompat;
 #ifndef DEDICATED
 cvar_t	*com_maxfps;
+cvar_t	*com_fpsSync;
 cvar_t	*com_maxfpsUnfocused;
 cvar_t	*com_yieldCPU;
 cvar_t	*com_timedemo;
@@ -4149,9 +4150,12 @@ void Com_Init( char *commandLine ) {
 	// init commands and vars
 	//
 #ifndef DEDICATED
-	com_maxfps = Cvar_Get( "com_maxfps", "125", 0 ); // try to force that in some light way
+	com_maxfps = Cvar_Get( "com_maxfps", "0", 0 ); // no default cap: 0 = unlimited
 	Cvar_CheckRange( com_maxfps, "0", "1000", CV_INTEGER );
-	Cvar_SetDescription( com_maxfps, "Sets maximum frames per second." );
+	Cvar_SetDescription( com_maxfps, "Sets maximum frames per second. 0 = unlimited. The requested rate is hit exactly on average (fractional frame intervals), e.g. 240 stays 240. Ignored while com_fpsSync is enabled." );
+	com_fpsSync = Cvar_Get( "com_fpsSync", "0", CVAR_ARCHIVE_ND );
+	Cvar_CheckRange( com_fpsSync, "0", "1", CV_INTEGER );
+	Cvar_SetDescription( com_fpsSync, "Synchronize the frame rate cap with the current monitor refresh rate, overriding com_maxfps. com_maxfpsUnfocused still applies when the window is unfocused." );
 	com_maxfpsUnfocused = Cvar_Get( "com_maxfpsUnfocused", "60", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_maxfpsUnfocused, "0", "1000", CV_INTEGER );
 	Cvar_SetDescription( com_maxfpsUnfocused, "Sets maximum frames per second in unfocused game window." );
@@ -4516,6 +4520,9 @@ void Com_Frame( qboolean noDelay ) {
 
 #ifndef DEDICATED
 	static int bias = 0;
+	static int fpsAcc = 0;	// Bresenham accumulator for fractional frame intervals
+	static int syncedFps = 0;	// cached monitor refresh rate for com_fpsSync
+	static int nextSyncCheck = 0;
 #endif
 	int	msec, realMsec, minMsec;
 	int	sleepMsec;
@@ -4581,13 +4588,43 @@ void Com_Frame( qboolean noDelay ) {
 			minMsec = 0;
 			bias = 0;
 		} else {
-			if ( !gw_active && com_maxfpsUnfocused->integer > 0 )
-				minMsec = 1000 / com_maxfpsUnfocused->integer;
-			else
-			if ( com_maxfps->integer > 0 )
-				minMsec = 1000 / com_maxfps->integer;
-			else
+			int	fps = ( !gw_active && com_maxfpsUnfocused->integer > 0 )
+				? com_maxfpsUnfocused->integer : com_maxfps->integer;
+
+			// com_fpsSync: cap at the current monitor refresh rate,
+			// overriding com_maxfps (the unfocused cap above still
+			// wins when unfocused). Re-queried once per second, so
+			// moving the window to another monitor or changing the
+			// desktop mode applies without a restart.
+			if ( com_fpsSync->integer && ( gw_active || com_maxfpsUnfocused->integer <= 0 ) ) {
+				if ( com_frameTime >= nextSyncCheck ) {
+					int rr = Sys_DisplayRefreshRate();
+					if ( rr > 0 ) {
+						syncedFps = rr;
+					}
+					nextSyncCheck = com_frameTime + 1000;
+				}
+				if ( syncedFps > 0 ) {
+					fps = syncedFps;
+				}
+			}
+
+			if ( fps > 0 ) {
+				// fractional msec interval: 1000/fps is not integer
+				// (e.g. 240fps = 4.166ms, not 4ms = 250fps), so
+				// alternate between floor and ceil intervals with
+				// a Bresenham accumulator to hit the requested
+				// framerate exactly on average
+				minMsec = 1000 / fps;
+				fpsAcc += 1000 % fps;
+				if ( fpsAcc >= fps ) {
+					fpsAcc -= fps;
+					minMsec++;
+				}
+			} else {
+				fpsAcc = 0;
 				minMsec = 1;
+			}
 
 			timeVal = com_frameTime - lastTime;
 			bias += timeVal - minMsec;
@@ -4617,8 +4654,18 @@ void Com_Frame( qboolean noDelay ) {
 #ifndef DEDICATED
 		if ( !gw_minimized && timeVal > com_yieldCPU->integer )
 			sleepMsec = com_yieldCPU->integer;
-		if ( timeVal > sleepMsec )
-			Com_EventLoop();
+		if ( timeVal > sleepMsec ) {
+			int	evTime = Com_EventLoop();
+
+			// pump console commands and client network traffic on
+			// the fixed cl_cmdMsec cadence while waiting for the
+			// next render deadline, instead of quantizing them
+			// to rendered frames
+			Cbuf_Execute();
+			if ( !com_dedicated->integer && com_cl_running->integer ) {
+				CL_SendCmdAt( evTime );
+			}
+		}
 #endif
 		NET_Sleep( sleepMsec * 1000 - 500 );
 	} while( Com_TimeVal( minMsec ) );

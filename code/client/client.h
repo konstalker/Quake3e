@@ -415,6 +415,7 @@ extern	cvar_t	*cl_autoRecordDemo;
 extern	cvar_t	*cl_drawRecording;
 
 extern	cvar_t	*com_maxfps;
+extern	cvar_t	*com_fpsSync;
 
 extern	cvar_t	*vid_xpos;
 extern	cvar_t	*vid_ypos;

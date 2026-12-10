@@ -136,6 +136,9 @@ static int GetStatusBarHeight( void )
 static int GetTimerMsec( void )
 {
 	int msec;
+	int fps = 0;
+	static int fpsAcc = 0;
+
 	if ( !com_sv_running || !com_sv_running->integer ) {
 		msec = 50; // 20fps
 	} else {
@@ -143,17 +146,29 @@ static int GetTimerMsec( void )
 	}
 #ifndef DEDICATED
 	if ( com_cl_running && com_cl_running->integer ) {
-		if ( com_maxfps->integer ) {
-			msec = 1000 / com_maxfps->integer;
+		if ( com_fpsSync && com_fpsSync->integer ) {
+			fps = Sys_DisplayRefreshRate();
+		}
+		if ( !fps && com_maxfps->integer ) {
+			fps = com_maxfps->integer;
 		}
 		if ( Cvar_VariableIntegerValue( "com_maxfpsUnfocused" ) ) {
-			msec = 1000 / Cvar_VariableIntegerValue( "com_maxfpsUnfocused" );
+			fps = Cvar_VariableIntegerValue( "com_maxfpsUnfocused" );
 		}
 		if ( gw_minimized || CL_VideoRecording() ) {
 			return 0;
 		}
 	}
 #endif
+	if ( fps > 0 ) {
+		// fractional interval (e.g. 240fps = 4.166ms, not 4ms)
+		msec = 1000 / fps;
+		fpsAcc += 1000 % fps;
+		if ( fpsAcc >= fps ) {
+			fpsAcc -= fps;
+			msec++;
+		}
+	}
 	return msec;
 }
 
