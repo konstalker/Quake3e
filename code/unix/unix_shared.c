@@ -32,6 +32,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include <pwd.h>
 #include <dlfcn.h>
 #include <libgen.h>
+#include <pthread.h>
+#include <stdlib.h>
 
 #include "../qcommon/q_shared.h"
 #include "../qcommon/qcommon.h"
@@ -69,6 +71,72 @@ int Sys_Milliseconds( void )
 	curtime = (tp.tv_sec - sys_timeBase) * 1000 + tp.tv_usec / 1000;
 	
 	return curtime;
+}
+
+
+/*
+==================
+Sys_CreateMutex / Sys_CreateThread (pthread)
+==================
+*/
+struct sysMutex_s {
+	pthread_mutex_t	mutex;
+};
+
+struct sysThread_s {
+	pthread_t	thread;
+};
+
+sysMutex_t *Sys_CreateMutex( void ) {
+	sysMutex_t	*m;
+	pthread_mutexattr_t	attr;
+
+	m = malloc( sizeof( *m ) );
+	if ( !m ) {
+		return NULL;
+	}
+	pthread_mutexattr_init( &attr );
+	pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+	pthread_mutex_init( &m->mutex, &attr );
+	pthread_mutexattr_destroy( &attr );
+	return m;
+}
+
+void Sys_DestroyMutex( sysMutex_t *m ) {
+	if ( m ) {
+		pthread_mutex_destroy( &m->mutex );
+		free( m );
+	}
+}
+
+void Sys_LockMutex( sysMutex_t *m ) {
+	pthread_mutex_lock( &m->mutex );
+}
+
+void Sys_UnlockMutex( sysMutex_t *m ) {
+	pthread_mutex_unlock( &m->mutex );
+}
+
+sysThread_t *Sys_CreateThread( const char *name, sysThreadFunc_t func, void *data ) {
+	sysThread_t	*t;
+
+	(void)name;
+	t = malloc( sizeof( *t ) );
+	if ( !t ) {
+		return NULL;
+	}
+	if ( pthread_create( &t->thread, NULL, (void *(*)(void *))func, data ) != 0 ) {
+		free( t );
+		return NULL;
+	}
+	return t;
+}
+
+void Sys_WaitThread( sysThread_t *t ) {
+	if ( t ) {
+		pthread_join( t->thread, NULL );
+		free( t );
+	}
 }
 
 

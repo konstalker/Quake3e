@@ -639,6 +639,12 @@ void SCR_UpdateScreen( void ) {
 	{
 		// XXX
 		int in_anaglyphMode = Cvar_VariableIntegerValue("r_anaglyphMode");
+
+		// building the frame (cgame/UI VM calls, renderer frontend)
+		// touches shared engine state; serialize against the
+		// physics thread, but release the lock for EndFrame so
+		// physics keeps ticking while the GPU swap waits
+		Com_LockEngine();
 		// if running in stereo, we need to draw the frame twice
 		if ( cls.glconfig.stereoEnabled || in_anaglyphMode) {
 			SCR_DrawScreenField( STEREO_LEFT );
@@ -646,6 +652,7 @@ void SCR_UpdateScreen( void ) {
 		} else {
 			SCR_DrawScreenField( STEREO_CENTER );
 		}
+		Com_UnlockEngine();
 
 		if ( com_speeds->integer ) {
 			re.EndFrame( &time_frontend, &time_backend );

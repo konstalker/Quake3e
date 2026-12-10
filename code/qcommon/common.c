@@ -55,7 +55,58 @@ const int demo_protocols[] = { 66, 67, OLD_PROTOCOL_VERSION, NEW_PROTOCOL_VERSIO
 #define DEF_COMZONEMEGS		25
 #endif
 
-static jmp_buf abortframe;	// an ERR_DROP occurred, exit the entire frame
+#if defined(_MSC_VER)
+#define COM_TLS __declspec(thread)
+#else
+#define COM_TLS __thread
+#endif
+
+static COM_TLS jmp_buf abortframe;	// an ERR_DROP occurred, exit the entire frame (per-thread: main + physics)
+
+/*
+Engine lock: serializes access to shared engine/VM/FS/cvar state
+between the main (render) thread and the physics thread. It is
+recursive, so nested sections (Com_Printf inside a locked
+section, SCR_UpdateScreen inside CL_Frame, ...) are fine.
+The physics thread holds it while ticking SV_Frame and while
+generating/sending client commands; the main thread holds it
+while processing events/packets, executing console commands
+and building the render frame (but not while waiting for the
+GPU in re.EndFrame, and not while sleeping in the frame pacer).
+*/
+static sysMutex_t	*com_engineMutex = NULL;
+static COM_TLS int	com_engineLockDepth = 0;
+static volatile qboolean	com_shuttingDown = qfalse;
+#ifndef DEDICATED
+static sysThread_t	*com_physicsThread = NULL;
+static qboolean			com_physicsThreaded = qfalse;
+#endif
+
+void Com_LockEngine( void ) {
+	if ( !com_engineMutex ) {
+		return;
+	}
+	Sys_LockMutex( com_engineMutex );
+	com_engineLockDepth++;
+}
+
+void Com_UnlockEngine( void ) {
+	if ( !com_engineMutex || com_engineLockDepth <= 0 ) {
+		return;
+	}
+	com_engineLockDepth--;
+	Sys_UnlockMutex( com_engineMutex );
+}
+
+void Com_ForceUnlockEngine( void ) {
+	if ( !com_engineMutex ) {
+		return;
+	}
+	while ( com_engineLockDepth > 0 ) {
+		com_engineLockDepth--;
+		Sys_UnlockMutex( com_engineMutex );
+	}
+}
 
 int		CPU_Flags = 0;
 #ifdef USE_X87
@@ -188,6 +239,10 @@ void FORMAT_PRINTF(1, 2) QDECL Com_Printf( const char *fmt, ... ) {
 	len = Q_vsnprintf( msg, sizeof( msg ), fmt, argptr );
 	va_end( argptr );
 
+	// console/redirect/logfile state is shared between the main
+	// and physics threads; recursive lock makes nested prints safe
+	Com_LockEngine();
+
 	if ( rd_buffer && !rd_flushing ) {
 		if ( len + (int)strlen( rd_buffer ) > ( rd_buffersize - 1 ) ) {
 			rd_flushing = qtrue;
@@ -199,6 +254,7 @@ void FORMAT_PRINTF(1, 2) QDECL Com_Printf( const char *fmt, ... ) {
 		// TTimo nooo .. that would defeat the purpose
 		//rd_flush(rd_buffer);
 		//*rd_buffer = '\0';
+		Com_UnlockEngine();
 		return;
 	}
 
@@ -256,6 +312,8 @@ void FORMAT_PRINTF(1, 2) QDECL Com_Printf( const char *fmt, ... ) {
 			FS_Write( msg, len, logfile );
 		}
 	}
+
+	Com_UnlockEngine();
 }
 
 
@@ -313,6 +371,11 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 		}
 	}
 
+	// shutdown below touches VMs/FS/cvars; serialize against the
+	// other thread (recursive: no-op level if already held here,
+	// released by Com_ForceUnlockEngine before the longjmp)
+	Com_LockEngine();
+
 	com_errorEntered = qtrue;
 
 	Cvar_SetIntegerValue( "com_errorCode", code );
@@ -363,6 +426,7 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 		FS_PureServerSetLoadedPaks( "", "" );
 		com_errorEntered = qfalse;
 
+		Com_ForceUnlockEngine();
 		Q_longjmp( abortframe, 1 );
 	} else if ( code == ERR_DROP ) {
 		Com_Printf( "********************\nERROR: %s\n********************\n",
@@ -379,6 +443,7 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 		FS_PureServerSetLoadedPaks( "", "" );
 		com_errorEntered = qfalse;
 
+		Com_ForceUnlockEngine();
 		Q_longjmp( abortframe, 1 );
 	} else if ( code == ERR_NEED_CD ) {
 		SV_Shutdown( "Server didn't have CD" );
@@ -397,6 +462,7 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 		FS_PureServerSetLoadedPaks( "", "" );
 		com_errorEntered = qfalse;
 
+		Com_ForceUnlockEngine();
 		Q_longjmp( abortframe, 1 );
 	} else {
 		VM_Forced_Unload_Start();
@@ -425,6 +491,8 @@ do the appropriate things.
 */
 void Com_Quit_f( void ) {
 	const char *p = Cmd_ArgsFrom( 1 );
+
+	com_shuttingDown = qtrue;	// stop the physics thread at its next check
 	// don't try to shutdown if we are in a recursive error
 	if ( !com_errorEntered ) {
 		// Some VMs might execute "quit" command directly,
@@ -2986,6 +3054,11 @@ int Com_EventLoop( void ) {
 	MSG_Init( &buf, bufData, MAX_MSGLEN );
 #endif // !DEDICATED
 
+	// event dispatch touches key/button state, client snapshots
+	// and (for loopback) server packet handling into the game VM;
+	// serialize against the physics thread for the whole dispatch
+	Com_LockEngine();
+
 	while ( 1 ) {
 		ev = Com_GetEvent();
 
@@ -3004,6 +3077,7 @@ int Com_EventLoop( void ) {
 				}
 			}
 #endif // !DEDICATED
+			Com_UnlockEngine();
 			return ev.evTime;
 		}
 
@@ -3038,6 +3112,7 @@ int Com_EventLoop( void ) {
 		}
 	}
 
+	Com_UnlockEngine();
 	return 0;	// never reached
 }
 
@@ -4019,12 +4094,20 @@ void Q_SetFPUCW( unsigned short *cw )
 Com_Init
 =================
 */
+#ifndef DEDICATED
+static int Com_PhysicsThread( void *data );
+#endif
+
 void Com_Init( char *commandLine ) {
 	const char *s;
 	int	qport;
 
 	// get the initial time base
 	Sys_Milliseconds();
+
+	// engine lock for main/physics thread synchronization;
+	// created before the first Com_Printf so logging is safe
+	com_engineMutex = Sys_CreateMutex();
 
 	Com_Printf( "%s %s %s\n", SVN_VERSION, PLATFORM_STRING, __DATE__ );
 
@@ -4334,6 +4417,19 @@ void Com_Init( char *commandLine ) {
 	NET_Init();
 
 	Com_Printf( "Working directory: %s\n", Sys_Pwd() );
+
+#ifndef DEDICATED
+	// start the independent physics thread: server ticks and
+	// client command/network steps no longer wait for renders
+	com_physicsThread = Sys_CreateThread( "physics", Com_PhysicsThread, NULL );
+	if ( com_physicsThread ) {
+		com_physicsThreaded = qtrue;
+		Com_Printf( "Physics thread started\n" );
+	} else {
+		Com_Printf( S_COLOR_YELLOW "WARNING: could not create physics thread, "
+			"simulation will run on the main thread\n" );
+	}
+#endif
 }
 
 
@@ -4511,6 +4607,94 @@ void Com_FrameInit( void )
 	lastTime = com_frameTime = Com_Milliseconds();
 }
 
+
+/*
+=================
+Com_PhysicsStep
+
+One simulation step batch: server ticks (SV_Frame, itself a
+fixed-timestep accumulator) plus client fixed-step command
+generation/packet sending (CL_SendCmdAt) and queued server
+packet flushing. Runs on the physics thread, or on the main
+thread as fallback if the thread could not be created.
+"now" is in the Sys_Milliseconds/com_frameTime domain.
+=================
+*/
+#ifndef DEDICATED
+static int	physicsLastTime;
+static int	physicsSvAccum;
+
+static void Com_PhysicsStep( int now ) {
+	int	elapsed;
+
+	if ( !physicsLastTime ) {
+		physicsLastTime = now;
+	}
+	elapsed = now - physicsLastTime;
+
+	if ( elapsed < 0 ) {
+		elapsed = 0;
+	}
+	physicsLastTime = now;
+
+	Com_LockEngine();
+
+	physicsSvAccum += elapsed;
+	if ( physicsSvAccum >= 4 ) {
+		// SV_Frame would block in Sys_Sleep(-1) when dedicated
+		// with no server running; the physics thread must never
+		// sleep indefinitely while holding the engine lock
+		if ( !( com_dedicated->integer && !com_sv_running->integer ) ) {
+			SV_Frame( Com_ModifyMsec( physicsSvAccum ) );
+		}
+		physicsSvAccum = 0;
+	}
+
+	CL_SendCmdAt( now );
+	SV_SendQueuedPackets();
+
+	Com_UnlockEngine();
+}
+#endif
+
+
+/*
+=================
+Com_PhysicsThread
+
+Independent simulation thread: ticks server physics and
+client input/network steps at their fixed cadences without
+waiting for render frames, and without delaying renders
+beyond the (short) engine-lock sections. Uses
+Sys_Milliseconds() only (never Com_Milliseconds(), which
+pumps OS events owned by the main thread).
+=================
+*/
+#ifndef DEDICATED
+static int Com_PhysicsThread( void *data ) {
+	(void)data;
+
+	physicsLastTime = Sys_Milliseconds();
+	physicsSvAccum = 0;
+
+	while ( !com_shuttingDown ) {
+		if ( Q_setjmp( abortframe ) ) {
+			// ERR_DROP/DISCONNECT: Com_Error already shut down
+			// server/client; release lock levels leaked by unwind
+			Com_ForceUnlockEngine();
+			physicsLastTime = Sys_Milliseconds();
+			physicsSvAccum = 0;
+			continue;
+		}
+
+		Com_PhysicsStep( Sys_Milliseconds() );
+		Sys_Sleep( 1 );
+	}
+
+	return 0;
+}
+#endif
+
 /*
 =================
 Com_Frame
@@ -4527,7 +4711,9 @@ void Com_Frame( qboolean noDelay ) {
 	int	msec, realMsec, minMsec;
 	int	sleepMsec;
 	int	timeVal;
+#ifdef DEDICATED
 	int	timeValSV;
+#endif
 
 	int	timeBeforeFirstEvents;
 	int	timeBeforeServer;
@@ -4642,6 +4828,7 @@ void Com_Frame( qboolean noDelay ) {
 	// waiting for incoming packets
 	if ( noDelay == qfalse )
 	do {
+#ifdef DEDICATED
 		if ( com_sv_running->integer ) {
 			timeValSV = SV_SendQueuedPackets();
 			timeVal = Com_TimeVal( minMsec );
@@ -4650,6 +4837,11 @@ void Com_Frame( qboolean noDelay ) {
 		} else {
 			timeVal = Com_TimeVal( minMsec );
 		}
+#else
+		// queued server packets are flushed by the physics thread
+		// (Com_PhysicsStep); here we only pace the render frame
+		timeVal = Com_TimeVal( minMsec );
+#endif
 		sleepMsec = timeVal;
 #ifndef DEDICATED
 		if ( !gw_minimized && timeVal > com_yieldCPU->integer )
@@ -4657,12 +4849,11 @@ void Com_Frame( qboolean noDelay ) {
 		if ( timeVal > sleepMsec ) {
 			int	evTime = Com_EventLoop();
 
-			// pump console commands and client network traffic on
-			// the fixed cl_cmdMsec cadence while waiting for the
-			// next render deadline, instead of quantizing them
-			// to rendered frames
+			// pump console commands while waiting for the next
+			// render deadline; client network steps run on the
+			// physics thread (fallback: pump them here)
 			Cbuf_Execute();
-			if ( !com_dedicated->integer && com_cl_running->integer ) {
+			if ( !com_physicsThreaded && !com_dedicated->integer && com_cl_running->integer ) {
 				CL_SendCmdAt( evTime );
 			}
 		}
@@ -4686,13 +4877,22 @@ void Com_Frame( qboolean noDelay ) {
 		timeBeforeServer = Sys_Milliseconds();
 	}
 
+#ifdef DEDICATED
 	SV_Frame( msec );
+#else
+	// simulation ticks run on the physics thread; step here
+	// only as fallback if the thread could not be created
+	if ( !com_physicsThreaded ) {
+		Com_PhysicsStep( com_frameTime );
+	}
+#endif
 
 	// if "dedicated" has been modified, start up
 	// or shut down the client system.
 	// Do this after the server may have started,
 	// but before the client tries to auto-connect
 	if ( com_dedicated->modified ) {
+		Com_LockEngine();
 		// get the latched value
 		Cvar_Get( "dedicated", "0", 0 );
 		com_dedicated->modified = qfalse;
@@ -4715,6 +4915,7 @@ void Com_Frame( qboolean noDelay ) {
 			SV_AddDedicatedCommands();
 			gw_minimized = qtrue;
 		}
+		Com_UnlockEngine();
 	}
 
 #ifdef DEDICATED
@@ -4754,7 +4955,9 @@ void Com_Frame( qboolean noDelay ) {
 	}
 #endif
 
+	Com_LockEngine();
 	NET_FlushPacketQueue( 0 );
+	Com_UnlockEngine();
 
 	Cbuf_Wait();
 

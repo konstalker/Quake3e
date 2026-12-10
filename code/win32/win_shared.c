@@ -55,6 +55,70 @@ int Sys_Milliseconds( void )
 
 /*
 ================
+Sys_CreateMutex / Sys_CreateThread (Win32)
+================
+*/
+struct sysMutex_s {
+	CRITICAL_SECTION	cs;
+};
+
+struct sysThread_s {
+	HANDLE	handle;
+};
+
+sysMutex_t *Sys_CreateMutex( void ) {
+	sysMutex_t	*m;
+
+	m = malloc( sizeof( *m ) );
+	if ( !m ) {
+		return NULL;
+	}
+	InitializeCriticalSection( &m->cs );
+	return m;
+}
+
+void Sys_DestroyMutex( sysMutex_t *m ) {
+	if ( m ) {
+		DeleteCriticalSection( &m->cs );
+		free( m );
+	}
+}
+
+void Sys_LockMutex( sysMutex_t *m ) {
+	EnterCriticalSection( &m->cs );
+}
+
+void Sys_UnlockMutex( sysMutex_t *m ) {
+	LeaveCriticalSection( &m->cs );
+}
+
+sysThread_t *Sys_CreateThread( const char *name, sysThreadFunc_t func, void *data ) {
+	sysThread_t	*t;
+
+	(void)name;
+	t = malloc( sizeof( *t ) );
+	if ( !t ) {
+		return NULL;
+	}
+	t->handle = CreateThread( NULL, 0, (LPTHREAD_START_ROUTINE)func, data, 0, NULL );
+	if ( !t->handle ) {
+		free( t );
+		return NULL;
+	}
+	return t;
+}
+
+void Sys_WaitThread( sysThread_t *t ) {
+	if ( t ) {
+		WaitForSingleObject( t->handle, INFINITE );
+		CloseHandle( t->handle );
+		free( t );
+	}
+}
+
+
+/*
+================
 Sys_RandomBytes
 ================
 */

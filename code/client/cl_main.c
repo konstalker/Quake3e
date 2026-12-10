@@ -2975,6 +2975,12 @@ CL_Frame
 */
 void CL_Frame( int msec, int realMsec ) {
 
+	// most of CL_Frame touches shared client/VM/cvar state that
+	// the physics thread also accesses; hold the engine lock,
+	// except around SCR_UpdateScreen (GPU submission must not
+	// block physics, and physics must not block the swap)
+	Com_LockEngine();
+
 #ifdef USE_CURL
 	if ( download.cURL ) {
 		Com_DL_Perform( &download );
@@ -2982,6 +2988,7 @@ void CL_Frame( int msec, int realMsec ) {
 #endif
 
 	if ( !com_cl_running->integer ) {
+		Com_UnlockEngine();
 		return;
 	}
 
@@ -2998,9 +3005,12 @@ void CL_Frame( int msec, int realMsec ) {
 			cls.frametime = msec;
 			cls.realtime += msec;
 			cls.framecount++;
+			Com_UnlockEngine();
 			SCR_UpdateScreen();
+			Com_LockEngine();
 			S_Update( realMsec );
 			Con_RunConsole();
+			Com_UnlockEngine();
 			return;
 		}
 	}
@@ -3093,8 +3103,8 @@ void CL_Frame( int msec, int realMsec ) {
 		CL_CheckTimeout();
 	}
 
-	// send intentions now
-	CL_SendCmd();
+	// client commands/packets are sent by the physics thread
+	// (Com_PhysicsStep -> CL_SendCmdAt), not from the render path
 
 	// resend a connection request if necessary
 	CL_CheckForResend();
@@ -3102,9 +3112,12 @@ void CL_Frame( int msec, int realMsec ) {
 	// decide on the serverTime to render
 	CL_SetCGameTime();
 
-	// update the screen
+	// update the screen (lock released inside SCR_UpdateScreen
+	// while submitting to the GPU backend)
 	cls.framecount++;
+	Com_UnlockEngine();
 	SCR_UpdateScreen();
+	Com_LockEngine();
 
 	// update audio
 	S_Update( realMsec );
@@ -3113,6 +3126,8 @@ void CL_Frame( int msec, int realMsec ) {
 	SCR_RunCinematic();
 
 	Con_RunConsole();
+
+	Com_UnlockEngine();
 }
 
 

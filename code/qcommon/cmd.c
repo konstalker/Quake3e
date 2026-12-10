@@ -258,8 +258,13 @@ void Cbuf_Execute( void )
 	qboolean in_star_comment;
 	qboolean in_slash_comment;
 
+	// console commands can touch any engine subsystem; serialize
+	// against the physics thread (recursive, callers may hold it)
+	Com_LockEngine();
+
 	if ( cmd_wait > 0 ) {
 		// delay command buffer execution
+		Com_UnlockEngine();
 		return;
 	}
 
@@ -348,6 +353,8 @@ void Cbuf_Execute( void )
 			break;
 		}
 	}
+
+	Com_UnlockEngine();
 }
 
 

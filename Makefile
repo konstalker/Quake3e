@@ -633,7 +633,7 @@ else
   endif
 
   ifeq ($(PLATFORM),linux)
-    LDFLAGS += -ldl -Wl,--hash-style=both
+    LDFLAGS += -ldl -lpthread -Wl,--hash-style=both
     ifeq ($(ARCH),x86)
       # linux32 make ...
       BASE_CFLAGS += -m32

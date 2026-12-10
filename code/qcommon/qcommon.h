@@ -1372,6 +1372,29 @@ int Sys_MonkeyShouldBeSpanked( void );
 int Sys_DisplayRefreshRate( void );
 // refresh rate (Hz) of the display the game window is on, 0 if unavailable
 
+// platform thread/mutex primitives (unix_shared.c / win_shared.c)
+typedef struct sysMutex_s sysMutex_t;
+typedef struct sysThread_s sysThread_t;
+typedef int (*sysThreadFunc_t)( void *data );
+
+sysMutex_t	*Sys_CreateMutex( void );
+// creates a recursive mutex (same thread may lock multiple times)
+void	Sys_DestroyMutex( sysMutex_t *m );
+void	Sys_LockMutex( sysMutex_t *m );
+void	Sys_UnlockMutex( sysMutex_t *m );
+
+sysThread_t	*Sys_CreateThread( const char *name, sysThreadFunc_t func, void *data );
+void	Sys_WaitThread( sysThread_t *t );
+
+// engine-wide recursive lock protecting shared engine/VM/FS/cvar state
+// between the main (render) thread and the physics thread.
+// Implemented in common.c on top of Sys_CreateMutex.
+void	Com_LockEngine( void );
+void	Com_UnlockEngine( void );
+void	Com_ForceUnlockEngine( void );
+// releases every recursion level held by the calling thread;
+// used before longjmp-ing out of a locked section on ERR_DROP
+
 void *Sys_LoadLibrary( const char *name );
 void *Sys_LoadFunction( void *handle, const char *name );
 int   Sys_LoadFunctionErrors( void );
