@@ -94,6 +94,7 @@ void RandR_UpdateMonitor( int x, int y, int w, int h );
 qboolean RandR_SetMode( int *width, int *height, int *rate );
 void RandR_RestoreMode( void );
 int RandR_GetRefreshRate( void );
+int RandR_GetRefreshRateMilliHz( void );
 void RandR_SetGamma( unsigned char red[256], unsigned char green[256], unsigned char blue[256] );
 void RandR_RestoreGamma( void );
 

@@ -983,43 +983,61 @@ or bursted delayed packets.
 static void CL_AdjustTimeDelta( void ) {
 	int		newDelta;
 	int		deltaDelta;
+	int		count, i;
 
 	cl.newSnapshots = qfalse;
+
+	// snapshots parsed since the last adjustment: the drift below
+	// is applied per snapshot, not per rendered frame, so the
+	// server-time estimate fed to the cgame (and thus prediction)
+	// evolves identically at any framerate even when several
+	// snapshots arrived during one long frame
+	count = cl.newSnapshotCount;
+	cl.newSnapshotCount = 0;
+	if ( count < 1 ) {
+		count = 1;
+	}
+	if ( count > 16 ) {
+		count = 16;
+	}
 
 	// the delta never drifts when replaying a demo
 	if ( clc.demoplaying ) {
 		return;
 	}
 
-	newDelta = cl.snap.serverTime - cls.realtime;
-	deltaDelta = abs( newDelta - cl.serverTimeDelta );
+	for ( i = 0; i < count; i++ ) {
+		newDelta = cl.snap.serverTime - cls.realtime;
+		deltaDelta = abs( newDelta - cl.serverTimeDelta );
 
-	if ( deltaDelta > RESET_TIME ) {
-		cl.serverTimeDelta = newDelta;
-		cl.oldServerTime = cl.snap.serverTime;	// FIXME: is this a problem for cgame?
-		cl.serverTime = cl.snap.serverTime;
-		if ( cl_showTimeDelta->integer ) {
-			Com_Printf( "<RESET> " );
-		}
-	} else if ( deltaDelta > 100 ) {
-		// fast adjust, cut the difference in half
-		if ( cl_showTimeDelta->integer ) {
-			Com_Printf( "<FAST> " );
-		}
-		cl.serverTimeDelta = ( cl.serverTimeDelta + newDelta ) >> 1;
-	} else {
-		// slow drift adjust, only move 1 or 2 msec
+		if ( deltaDelta > RESET_TIME ) {
+			cl.serverTimeDelta = newDelta;
+			cl.oldServerTime = cl.snap.serverTime;	// FIXME: is this a problem for cgame?
+			cl.serverTime = cl.snap.serverTime;
+			if ( cl_showTimeDelta->integer ) {
+				Com_Printf( "<RESET> " );
+			}
+			break;	// further iterations would only slow-drift
+		} else if ( deltaDelta > 100 ) {
+			// fast adjust, cut the difference in half
+			if ( cl_showTimeDelta->integer ) {
+				Com_Printf( "<FAST> " );
+			}
+			cl.serverTimeDelta = ( cl.serverTimeDelta + newDelta ) >> 1;
+		} else {
+			// slow drift adjust, only move 1 or 2 msec
 
-		// if any of the frames between this and the previous snapshot
-		// had to be extrapolated, nudge our sense of time back a little
-		// the granularity of +1 / -2 is too high for timescale modified frametimes
-		if ( com_timescale->value == 0 || com_timescale->value == 1 ) {
-			if ( cl.extrapolatedSnapshot ) {
-				cl.extrapolatedSnapshot = qfalse;
-				cl.serverTimeDelta -= 2;
-			} else {
-				// otherwise, move our sense of time forward to minimize total latency
-				cl.serverTimeDelta++;
+			// if any of the frames between this and the previous snapshot
+			// had to be extrapolated, nudge our sense of time back a little
+			// the granularity of +1 / -2 is too high for timescale modified frametimes
+			if ( com_timescale->value == 0 || com_timescale->value == 1 ) {
+				if ( cl.extrapolatedSnapshot ) {
+					cl.extrapolatedSnapshot = qfalse;
+					cl.serverTimeDelta -= 2;
+				} else {
+					// otherwise, move our sense of time forward to minimize total latency
+					cl.serverTimeDelta++;
+				}
 			}
 		}
 	}

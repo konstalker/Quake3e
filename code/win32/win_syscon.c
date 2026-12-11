@@ -152,8 +152,10 @@ static int GetTimerMsec( void )
 		if ( !gw_active && Cvar_VariableIntegerValue( "com_maxfpsUnfocused" ) ) {
 			fps = Cvar_VariableIntegerValue( "com_maxfpsUnfocused" );
 		} else {
-			if ( com_fpsSync && com_fpsSync->integer ) {
-				fps = Sys_DisplayRefreshRate();
+			// mirror Com_Frame: fpsSync only paces the frame when no
+			// driver present-mode pacing (r_swapInterval >= 1) is active
+			if ( com_fpsSync && com_fpsSync->integer && Cvar_VariableIntegerValue( "r_swapInterval" ) < 1 ) {
+				fps = ( Sys_DisplayRefreshRateMilliHz() + 500 ) / 1000;
 			}
 			if ( !fps && com_maxfps->integer ) {
 				fps = com_maxfps->integer;

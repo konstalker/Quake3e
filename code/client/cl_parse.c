@@ -322,6 +322,7 @@ static void CL_ParseSnapshot( msg_t *msg ) {
 	}
 
 	cl.newSnapshots = qtrue;
+	cl.newSnapshotCount++;
 
 	clc.eventMask |= EM_SNAPSHOT;
 }

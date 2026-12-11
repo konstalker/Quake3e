@@ -139,6 +139,29 @@ void Sys_WaitThread( sysThread_t *t ) {
 	}
 }
 
+void Sys_YieldCPU( void ) {
+	sched_yield();
+}
+
+void Sys_SetThreadPriority( sysThread_t *t, int priority ) {
+	struct sched_param param;
+
+	if ( !t ) {
+		return;
+	}
+	// best effort: SCHED_RR needs CAP_SYS_NICE / RLIMIT_RTPRIO and will
+	// simply fail for unprivileged users; the physics thread yields in
+	// its wait loop, so even a granted RT priority cannot starve others
+	memset( &param, 0, sizeof( param ) );
+	if ( priority >= 1 ) {
+		param.sched_priority = priority >= 2 ? 2 : 1;
+		pthread_setschedparam( t->thread, SCHED_RR, &param );
+	} else {
+		param.sched_priority = 0;
+		pthread_setschedparam( t->thread, SCHED_OTHER, &param );
+	}
+}
+
 
 char *strlwr( char *s ) {
   if ( s==NULL ) { // bk001204 - paranoia

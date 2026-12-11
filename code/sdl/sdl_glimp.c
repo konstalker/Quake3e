@@ -194,13 +194,14 @@ static SDL_HitTestResult SDL_HitTestFunc( SDL_Window *win, const SDL_Point *area
 
 /*
 ===============
-Sys_DisplayRefreshRate
+Sys_DisplayRefreshRateMilliHz
 
-Returns the refresh rate (Hz) of the display the game window
-is currently on, or 0 if unavailable.
+Returns the refresh rate of the display the game window is currently
+on in milli-Hz, or 0 if unavailable. SDL2 reports an integer Hz rate,
+so no fractional part is available here (59.94 Hz panels report 60).
 ===============
 */
-int Sys_DisplayRefreshRate( void )
+int Sys_DisplayRefreshRateMilliHz( void )
 {
 	SDL_DisplayMode mode;
 	int displayIndex = 0;
@@ -213,12 +214,25 @@ int Sys_DisplayRefreshRate( void )
 	}
 
 	if ( SDL_GetCurrentDisplayMode( displayIndex, &mode ) == 0 && mode.refresh_rate > 0 ) {
-		return mode.refresh_rate;
+		return mode.refresh_rate * 1000;
 	}
-	if ( SDL_GetDesktopDisplayMode( displayIndex, &mode ) == 0 ) {
-		return mode.refresh_rate;
+	if ( SDL_GetDesktopDisplayMode( displayIndex, &mode ) == 0 && mode.refresh_rate > 0 ) {
+		return mode.refresh_rate * 1000;
 	}
 	return 0;
+}
+
+/*
+===============
+Sys_DisplayRefreshRate
+
+Returns the refresh rate (Hz) of the display the game window
+is currently on, or 0 if unavailable.
+===============
+*/
+int Sys_DisplayRefreshRate( void )
+{
+	return Sys_DisplayRefreshRateMilliHz() / 1000;
 }
 
 

@@ -44,10 +44,12 @@ of stale commands after hitches/pauses.
 static cvar_t	*cl_cmdMsec;
 
 static int	cmdTime;			// end of last emitted cmd window (com_frameTime)
-static int	cmdNow;			// "now" for the current CL_CreateNewCommandsAt() call
 static int	curWindowStart;
 static int	curWindowEnd;
 static int	lastCmdServerTime;	// last stamped cmd->serverTime, 0 = none
+static int	stampServerDelta;	// physics-local server-time estimate offset: estimate = now + stampServerDelta
+static int	stampDeltaSnapNum;	// cl.snap.messageNum last folded into stampServerDelta
+static qboolean	stampDeltaValid;	// stampServerDelta has been anchored to a snapshot
 static int	currentCmdServerTime;
 static int	lastMouseTime;		// com_frameTime of last mouse consumption
 static int	packetAcc;			// fractional cl_maxpackets accumulator, in step*packets units
@@ -567,9 +569,13 @@ static void CL_MouseMove( usercmd_t *cmd )
 
 	// time over which the accumulated mouse delta was collected;
 	// used as the acceleration rate denominator instead of the
-	// render frame duration, so accel does not depend on FPS
-	accumMsec = cmdNow - lastMouseTime;
-	lastMouseTime = cmdNow;
+	// render frame duration, so accel does not depend on FPS.
+	// Measured in the fixed-window domain (curWindowEnd of the cmd
+	// consuming the delta minus the window end of the previous
+	// consuming cmd), not from the batch call time: at most calls
+	// several cmds are emitted at once with the same "now", and
+	// most physics steps carry no new mouse data at all.
+	accumMsec = curWindowEnd - lastMouseTime;
 	if ( accumMsec < 1 ) {
 		accumMsec = 1;
 	}
@@ -591,7 +597,10 @@ static void CL_MouseMove( usercmd_t *cmd )
 	cl.mouseDy[cl.mouseIndex] = 0;
 
 	if (mx == 0.0f && my == 0.0f)
-		return;
+		return; // no new data: keep lastMouseTime so the interval
+		        // keeps measuring since the last consuming cmd
+
+	lastMouseTime = curWindowEnd;
 
 	if ( cl_mouseAccel->value != 0.0f )
 	{
@@ -768,27 +777,81 @@ static usercmd_t CL_CreateCmd( void ) {
 
 /*
 =================
+CL_ServerTimeEstimateAt
+
+Physics-local estimate of current server time for cmd stamps.
+
+cl.serverTime is only updated once per rendered frame
+(CL_SetCGameTime), so stamping cmds from it makes the pmove
+step pattern (in particular the doubled catch-up steps)
+depend on the render framerate. Instead, maintain a delta
+between the "now" domain (Sys_Milliseconds/com_frameTime,
+the domain cmd windows already use) and server time here,
+on the cmd-generation cadence: each newly observed snapshot
+nudges the delta toward snap.serverTime - now (reset on
+huge disagreement, halved when far, +-2msec when close,
+like CL_AdjustTimeDelta), and the estimate extrapolates at
+real time between snapshots. The resulting stamp sequence
+depends on snapshot arrival times and the fixed cmd cadence
+only, not on how many frames were rendered in between.
+=================
+*/
+static int CL_ServerTimeEstimateAt( int now ) {
+	if ( cl.snap.valid && ( !stampDeltaValid || cl.snap.messageNum != stampDeltaSnapNum ) ) {
+		int	newDelta = cl.snap.serverTime - now;
+		int	deltaDelta = abs( newDelta - stampServerDelta );
+
+		stampDeltaSnapNum = cl.snap.messageNum;
+		stampDeltaValid = qtrue;
+
+		if ( !lastCmdServerTime || deltaDelta > 500 ) {
+			stampServerDelta = newDelta;
+		} else if ( deltaDelta > 100 ) {
+			// fast adjust, cut the difference in half
+			stampServerDelta = ( stampServerDelta + newDelta ) >> 1;
+		} else if ( deltaDelta > 2 ) {
+			// slow drift toward the snapshot-implied delta
+			stampServerDelta += newDelta > stampServerDelta ? 2 : -2;
+		} else {
+			stampServerDelta = newDelta;
+		}
+	}
+
+	if ( !stampDeltaValid ) {
+		return cl.serverTime;	// no snapshot observed yet
+	}
+	return now + stampServerDelta;
+}
+
+
+/*
+=================
 CL_NextCmdServerTime
 
 Returns the serverTime stamp for the next fixed-step cmd.
 Stamps advance by exactly step msec per cmd (so the server
-pmove step is constant at any render framerate), resyncing
-forward to the interpolated cl.serverTime estimate when it
-jumps ahead (new snapshot, lag spike). A large backward jump
-means a new level/connection: resync to the estimate.
+pmove step is constant at any render framerate). When the
+physics-local server-time estimate (CL_ServerTimeEstimateAt)
+jumps ahead (new snapshot, lag spike), the lag is caught up
+gradually over the following cmds with at most a doubled
+step (2*step), never with one huge pmove step. A large
+backward jump means a new level/connection: resync to the
+estimate.
 =================
 */
-static int CL_NextCmdServerTime( int step ) {
-	int	target = cl.serverTime;
+static int CL_NextCmdServerTime( int step, int now ) {
+	int	target = CL_ServerTimeEstimateAt( now );
+	int	delta = step;
 
 	if ( !lastCmdServerTime || target < lastCmdServerTime - 1000 ) {
 		lastCmdServerTime = target;
 		return target;
 	}
 	if ( target > lastCmdServerTime + step ) {
-		lastCmdServerTime = target - step;
+		int lag = target - ( lastCmdServerTime + step );
+		delta += lag < step ? lag : step;
 	}
-	lastCmdServerTime += step;
+	lastCmdServerTime += delta;
 	return lastCmdServerTime;
 }
 
@@ -858,14 +921,15 @@ event time so network traffic is not quantized by renders.
 static void CL_CreateNewCommandsAt( int now ) {
 	int	step, count;
 
-	cmdNow = now;
-
 	// no need to create usercmds until we have a gamestate;
 	// drop elapsed time and pending input while disconnected,
 	// so reconnecting does not produce a burst of stale cmds
 	if ( cls.state < CA_PRIMED ) {
 		cmdTime = now;
 		lastCmdServerTime = 0;
+		stampServerDelta = 0;
+		stampDeltaSnapNum = 0;
+		stampDeltaValid = qfalse;
 		lastMouseTime = now;
 		packetAcc = 0;
 		lastPacketCmdTime = 0;
@@ -890,7 +954,7 @@ static void CL_CreateNewCommandsAt( int now ) {
 	while ( cmdTime + step <= now && count < CL_CMD_MAX_PER_FRAME ) {
 		curWindowStart = cmdTime;
 		curWindowEnd = cmdTime + step;
-		currentCmdServerTime = CL_NextCmdServerTime( step );
+		currentCmdServerTime = CL_NextCmdServerTime( step, now );
 
 		cl.cmdNumber++;
 		cl.cmds[cl.cmdNumber & CMD_MASK] = CL_CreateCmd();

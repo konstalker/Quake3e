@@ -1334,6 +1334,42 @@ static qboolean GLW_StartOpenGL( void )
 
 
 /*
+** Sys_DisplayRefreshRateMilliHz
+**
+** Returns the refresh rate (milli-Hz) of the display the game window
+** is currently on, or 0 if unavailable. The device is resolved from
+** the window's monitor (multi-monitor safe), falling back to the
+** display selected at GL init. DEVMODE reports integer Hz only.
+*/
+int Sys_DisplayRefreshRateMilliHz( void )
+{
+	DEVMODE dm;
+	char deviceName[32];
+
+	deviceName[0] = '\0';
+	if ( g_wv.hWnd ) {
+		HMONITOR hMon = MonitorFromWindow( g_wv.hWnd, MONITOR_DEFAULTTONEAREST );
+		MONITORINFOEX mInfo;
+
+		memset( &mInfo, 0, sizeof( mInfo ) );
+		mInfo.cbSize = sizeof( mInfo );
+		if ( hMon && GetMonitorInfo( hMon, (LPMONITORINFO)&mInfo ) ) {
+			Q_strncpyz( deviceName, mInfo.szDevice, sizeof( deviceName ) );
+		}
+	}
+	if ( !deviceName[0] && glw_state.displayName[0] ) {
+		Q_strncpyz( deviceName, glw_state.displayName, sizeof( deviceName ) );
+	}
+
+	memset( &dm, 0, sizeof( dm ) );
+	dm.dmSize = sizeof( dm );
+	if ( EnumDisplaySettings( deviceName[0] ? deviceName : NULL, ENUM_CURRENT_SETTINGS, &dm ) ) {
+		return (int)dm.dmDisplayFrequency * 1000;
+	}
+	return 0;
+}
+
+/*
 ** Sys_DisplayRefreshRate
 **
 ** Returns the refresh rate (Hz) of the display the game window
@@ -1341,14 +1377,7 @@ static qboolean GLW_StartOpenGL( void )
 */
 int Sys_DisplayRefreshRate( void )
 {
-	DEVMODE dm;
-
-	memset( &dm, 0, sizeof( dm ) );
-	dm.dmSize = sizeof( dm );
-	if ( EnumDisplaySettings( glw_state.displayName[0] ? glw_state.displayName : NULL, ENUM_CURRENT_SETTINGS, &dm ) ) {
-		return dm.dmDisplayFrequency;
-	}
-	return 0;
+	return Sys_DisplayRefreshRateMilliHz() / 1000;
 }
 
 

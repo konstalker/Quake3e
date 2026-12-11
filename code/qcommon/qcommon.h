@@ -1328,7 +1328,11 @@ qboolean Sys_SetAffinityMask( const uint64_t mask );
 // Sys_Milliseconds should only be used for profiling purposes,
 // any game related timing information should come from event timestamps
 int		Sys_Milliseconds( void );
+// monotonic microseconds (differences only; never jumps with wall-clock
+// adjustments). Used for frame/physics pacing deadlines.
 int64_t	Sys_Microseconds( void );
+// give up the CPU briefly so another ready thread on this core can run
+void	Sys_YieldCPU( void );
 
 void	Sys_SnapVector( float *vector );
 
@@ -1375,6 +1379,9 @@ int Sys_MonkeyShouldBeSpanked( void );
 
 int Sys_DisplayRefreshRate( void );
 // refresh rate (Hz) of the display the game window is on, 0 if unavailable
+int Sys_DisplayRefreshRateMilliHz( void );
+// same, in milli-Hz (59940 for 59.94 Hz) where the platform reports a
+// fractional rate, otherwise Hz*1000; 0 if unavailable
 
 // platform thread/mutex primitives (unix_shared.c / win_shared.c)
 typedef struct sysMutex_s sysMutex_t;
@@ -1388,6 +1395,9 @@ void	Sys_LockMutex( sysMutex_t *m );
 void	Sys_UnlockMutex( sysMutex_t *m );
 
 sysThread_t	*Sys_CreateThread( const char *name, sysThreadFunc_t func, void *data );
+// best-effort priority hint: -1 below normal, 0 normal, 1 above normal,
+// 2 high. Silently ignored where the OS requires privileges for it.
+void		Sys_SetThreadPriority( sysThread_t *thread, int priority );
 void	Sys_WaitThread( sysThread_t *t );
 
 // engine-wide recursive lock protecting shared engine/VM/FS/cvar state

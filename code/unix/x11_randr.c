@@ -119,12 +119,18 @@ void monitor_add( int x, int y, int w, int h, const char *name, RROutput outputn
 }
 
 
-static int getRefreshRate( const XRRModeInfo *mode_info )
+static int getRefreshRateMilliHz( const XRRModeInfo *mode_info )
 {
 	if ( mode_info->hTotal && mode_info->vTotal )
-		return ( (double)mode_info->dotClock / ( (double)mode_info->hTotal * (double)mode_info->vTotal ) );
+		return (int)( ( (double)mode_info->dotClock / ( (double)mode_info->hTotal * (double)mode_info->vTotal ) ) * 1000.0 + 0.5 );
 	else
 		return 0;
+}
+
+static int getRefreshRate( const XRRModeInfo *mode_info )
+{
+	// rounded to nearest Hz (59.94 -> 60, not truncated to 59)
+	return ( getRefreshRateMilliHz( mode_info ) + 500 ) / 1000;
 }
 
 
@@ -140,7 +146,7 @@ static const XRRModeInfo* getModeInfo( const XRRScreenResources* sr, RRMode id )
 }
 
 
-int RandR_GetRefreshRate( void )
+int RandR_GetRefreshRateMilliHz( void )
 {
 	XRRScreenResources *sr;
 	XRRCrtcInfo *crtc_info;
@@ -164,12 +170,17 @@ int RandR_GetRefreshRate( void )
 	{
 		mode_info = getModeInfo( sr, crtc_info->mode );
 		if ( mode_info )
-			rate = getRefreshRate( mode_info );
+			rate = getRefreshRateMilliHz( mode_info );
 		_XRRFreeCrtcInfo( crtc_info );
 	}
 	_XRRFreeScreenResources( sr );
 
 	return rate;
+}
+
+int RandR_GetRefreshRate( void )
+{
+	return ( RandR_GetRefreshRateMilliHz() + 500 ) / 1000;
 }
 
 

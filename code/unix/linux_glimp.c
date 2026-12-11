@@ -2171,6 +2171,19 @@ int Sys_DisplayRefreshRate( void )
 	return RandR_GetRefreshRate();
 }
 
+/*
+=================
+Sys_DisplayRefreshRateMilliHz
+
+Returns the refresh rate (milli-Hz) of the monitor the game window
+is currently on (via RandR), or 0 if unavailable.
+=================
+*/
+int Sys_DisplayRefreshRateMilliHz( void )
+{
+	return RandR_GetRefreshRateMilliHz();
+}
+
 
 /*
 =================

@@ -116,6 +116,25 @@ void Sys_WaitThread( sysThread_t *t ) {
 	}
 }
 
+void Sys_YieldCPU( void ) {
+	SwitchToThread();
+}
+
+void Sys_SetThreadPriority( sysThread_t *t, int priority ) {
+	if ( !t || !t->handle ) {
+		return;
+	}
+	if ( priority >= 2 ) {
+		SetThreadPriority( t->handle, THREAD_PRIORITY_HIGHEST );
+	} else if ( priority == 1 ) {
+		SetThreadPriority( t->handle, THREAD_PRIORITY_ABOVE_NORMAL );
+	} else if ( priority < 0 ) {
+		SetThreadPriority( t->handle, THREAD_PRIORITY_BELOW_NORMAL );
+	} else {
+		SetThreadPriority( t->handle, THREAD_PRIORITY_NORMAL );
+	}
+}
+
 
 /*
 ================

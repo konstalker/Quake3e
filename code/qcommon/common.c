@@ -28,6 +28,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include <netinet/in.h>
 #include <sys/stat.h> // umask
 #include <sys/time.h>
+#include <time.h> // clock_gettime(CLOCK_MONOTONIC) for Sys_Microseconds
 #else
 #include <winsock.h>
 #if defined(_DEBUG)
@@ -1009,10 +1010,16 @@ int64_t Sys_Microseconds( void )
 
 	return ((curr.QuadPart - base.QuadPart) * 1000000LL) / freq.QuadPart;
 #else
-	struct timeval curr;
-	gettimeofday( &curr, NULL );
+	// monotonic clock: pacing deadlines must not jump when the wall
+	// clock is adjusted (NTP step, VM suspend/resume). Only differences
+	// are ever used, so the origin does not matter. Sys_Milliseconds()
+	// deliberately stays on gettimeofday: its domain is tied to X11
+	// event timestamps via sys_timeBase (see Sys_XTimeToSysTime).
+	struct timespec ts;
 
-	return (int64_t)curr.tv_sec * 1000000LL + (int64_t)curr.tv_usec;
+	clock_gettime( CLOCK_MONOTONIC, &ts );
+
+	return (int64_t)ts.tv_sec * 1000000LL + (int64_t)( ts.tv_nsec / 1000 );
 #endif
 }
 
@@ -4236,10 +4243,10 @@ void Com_Init( char *commandLine ) {
 #ifndef DEDICATED
 	com_maxfps = Cvar_Get( "com_maxfps", "0", 0 ); // no default cap: 0 = unlimited
 	Cvar_CheckRange( com_maxfps, "0", "1000", CV_INTEGER );
-	Cvar_SetDescription( com_maxfps, "Sets maximum frames per second. 0 = unlimited. The requested rate is hit exactly on average (fractional frame intervals), e.g. 240 stays 240. Ignored while com_fpsSync is enabled." );
+	Cvar_SetDescription( com_maxfps, "Sets maximum frames per second. 0 = unlimited (still floored at ~1000 fps). The cap is paced with a microsecond deadline in Com_Frame, so fractional rates (e.g. 59.94, 240) are hit exactly on average. Ignored while com_fpsSync is enabled. Note this is a software pacing cap, not V-Sync: with r_swapInterval >= 1 the driver already paces to the refresh rate and both pacers together cause judder." );
 	com_fpsSync = Cvar_Get( "com_fpsSync", "0", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_fpsSync, "0", "1", CV_INTEGER );
-	Cvar_SetDescription( com_fpsSync, "Synchronize the (software) frame rate cap with the current monitor refresh rate, overriding com_maxfps. This is a pacing cap in Com_Frame, not V-Sync: it is ignored while r_swapInterval is 1 (V-Sync already paces to the refresh rate, and double pacing causes judder). com_maxfpsUnfocused still applies when the window is unfocused." );
+	Cvar_SetDescription( com_fpsSync, "Synchronize the (software) frame rate cap with the current monitor refresh rate, overriding com_maxfps. This is a pacing cap in Com_Frame, not V-Sync: it is ignored while r_swapInterval >= 1 (any driver present-mode pacing, including Vulkan mailbox, already paces to the refresh rate, and double pacing causes judder). The refresh rate is re-queried once per second (fractional rates such as 59.94 Hz are honored where the platform reports them). com_maxfpsUnfocused still applies when the window is unfocused." );
 	com_physicsFPS = Cvar_Get( "com_physicsFPS", "0", CVAR_ROM );
 	Cvar_SetDescription( com_physicsFPS, "Measured physics step rate (steps per second), updated by the physics thread. Read-only." );
 	com_maxfpsUnfocused = Cvar_Get( "com_maxfpsUnfocused", "60", CVAR_ARCHIVE_ND );
@@ -4427,6 +4434,11 @@ void Com_Init( char *commandLine ) {
 	com_physicsThread = Sys_CreateThread( "physics", Com_PhysicsThread, NULL );
 	if ( com_physicsThread ) {
 		com_physicsThreaded = qtrue;
+		// above-normal priority (best effort): physics deadlines are
+		// short and the thread yields while waiting, so it cannot
+		// starve the render thread, but it should not be preempted
+		// by background load right at a step boundary
+		Sys_SetThreadPriority( com_physicsThread, 1 );
 		Com_Printf( "Physics thread started\n" );
 	} else {
 		Com_Printf( S_COLOR_YELLOW "WARNING: could not create physics thread, "
@@ -4682,6 +4694,13 @@ static void Com_PhysicsStep( int now ) {
 			SV_Frame( Com_ModifyMsec( tickMsec ) );
 			physicsSvAccum -= tickMsec;
 			ticks++;
+			// yield the engine lock between ticks of a catch-up burst
+			// so the render thread is not convoyed behind all of them;
+			// SV_Frame returns with consistent state, so this is safe
+			if ( physicsSvAccum >= tickMsec && ticks < COM_PHYSICS_MAX_TICKS_PER_STEP ) {
+				Com_UnlockEngine();
+				Com_LockEngine();
+			}
 		}
 		if ( physicsSvAccum >= tickMsec ) {
 			physicsSvAccum = 0;	// drop backlog after extreme hitches
@@ -4690,6 +4709,11 @@ static void Com_PhysicsStep( int now ) {
 		physicsSvAccum = 0;
 	}
 	}
+
+	// yield the lock once before generating client commands so the
+	// main thread can dispatch fresh key/mouse events first
+	Com_UnlockEngine();
+	Com_LockEngine();
 
 	CL_SendCmdAt( now );
 	SV_SendQueuedPackets();
@@ -4706,12 +4730,14 @@ Com_PhysicsThread
 Independent simulation thread with a stable fixed cadence:
 iterations are deadline-scheduled at exactly cl_cmdMsec
 intervals (microsecond clock), sleeping most of the remainder
-and spinning the last ~1ms, so every step starts on schedule
-and takes the same total time regardless of how long the work
-itself took. Overruns (step took longer than the period, e.g.
-lock contention with the render thread) drop missed beats and
-resync instead of bursting. Server ticks inside each step are
-also fixed-size (see Com_PhysicsStep).
+and spinning only the final stretch (at most 1ms, a quarter
+period for sub-4ms steps), yielding the CPU in between so the
+spin cannot starve the render thread on the same core. While
+the window is minimized there is no spinning at all. Overruns
+(step took longer than the period, e.g. lock contention with
+the render thread) drop missed beats and resync instead of
+bursting. Server ticks inside each step are also fixed-size
+(see Com_PhysicsStep).
 Uses Sys_Milliseconds()/Sys_Microseconds() only (never
 Com_Milliseconds(), which pumps OS events owned by the main
 thread).
@@ -4752,12 +4778,36 @@ static int Com_PhysicsThread( void *data ) {
 			// overrun: drop missed beats and resync
 			nextDeadline = nowUs + periodUs;
 		} else {
+			// spin budget: 1ms for period >= 4ms, a quarter period
+			// below that (a 1ms period must not become a pure spin)
+			const int64_t spinUs = periodUs >= 4000 ? 1000 : periodUs / 4;
 			sleepUs = nextDeadline - nowUs;
-			if ( sleepUs > 2000 ) {
-				Sys_Sleep( (int)( ( sleepUs - 1000 ) / 1000 ) );
-			}
-			while ( !com_shuttingDown && Sys_Microseconds() < nextDeadline ) {
-				// spin the final stretch for a stable cadence
+			if ( gw_minimized ) {
+				// no busy-wait while minimized: sleep in chunks
+				// until the deadline (Sys_Sleep granularity is
+				// ~1ms, so the last stretch yields instead)
+				while ( !com_shuttingDown && Sys_Microseconds() < nextDeadline ) {
+					int64_t remainUs = nextDeadline - Sys_Microseconds();
+					if ( remainUs > 2000 ) {
+						Sys_Sleep( (int)( ( remainUs - 1000 ) / 1000 ) );
+					} else {
+						Sys_YieldCPU();
+					}
+				}
+			} else {
+				if ( sleepUs > spinUs + 1000 ) {
+					Sys_Sleep( (int)( ( sleepUs - spinUs ) / 1000 ) );
+				}
+				while ( !com_shuttingDown ) {
+					int64_t remainUs = nextDeadline - Sys_Microseconds();
+					if ( remainUs <= 0 ) {
+						break;
+					}
+					if ( remainUs > spinUs ) {
+						Sys_YieldCPU();
+					}
+					// else: tight-spin the final stretch
+				}
 			}
 		}
 	}
@@ -4774,11 +4824,12 @@ Com_Frame
 void Com_Frame( qboolean noDelay ) {
 
 #ifndef DEDICATED
-	static int bias = 0;
-	static int fpsAcc = 0;	// Bresenham accumulator for fractional frame intervals
-	static int lastFps = -1;	// fps fpsAcc was accumulated for (reset on change)
-	static int syncedFps = 0;	// cached monitor refresh rate for com_fpsSync
-	static int nextSyncCheck = 0;
+	static int64_t	paceDeadlineUs = 0;	// next frame deadline (Sys_Microseconds domain)
+	static int		paceMilliHz = -1;		// effective fps cap (milli-Hz) of the last paced frame, -1 = resync
+	static int		syncedMilliHz = 0;		// cached monitor refresh rate for com_fpsSync
+	static int		nextSyncCheck = 0;
+	static qboolean	syncWarned = qfalse;
+	int64_t			pacePeriodUs = 0;		// >0: pace this frame to an absolute us deadline
 #endif
 	int	msec, realMsec, minMsec;
 	int	sleepMsec;
@@ -4838,76 +4889,129 @@ void Com_Frame( qboolean noDelay ) {
 	if ( com_dedicated->integer ) {
 		minMsec = SV_FrameMsec();
 #ifndef DEDICATED
-		bias = 0;
+		paceDeadlineUs = 0;
+		paceMilliHz = -1;
 #endif
 	} else {
 #ifndef DEDICATED
 		if ( noDelay ) {
 			minMsec = 0;
-			bias = 0;
+			paceDeadlineUs = 0;
+			paceMilliHz = -1;
 		} else {
-			int	fps = ( !gw_active && com_maxfpsUnfocused->integer > 0 )
-				? com_maxfpsUnfocused->integer : com_maxfps->integer;
+			int	milliHz;
+
+			if ( !gw_active && com_maxfpsUnfocused->integer > 0 ) {
+				milliHz = com_maxfpsUnfocused->integer * 1000;
+			} else {
+				milliHz = com_maxfps->integer * 1000;
+			}
 
 			// com_fpsSync: cap at the current monitor refresh rate,
 			// overriding com_maxfps (the unfocused cap above still
 			// wins when unfocused). Re-queried once per second, so
 			// moving the window to another monitor or changing the
 			// desktop mode applies without a restart. Skipped while
-			// V-Sync (r_swapInterval 1) already paces frames to the
-			// refresh rate: two independent pacers at the same rate
-			// drift against each other and drop whole refresh slots.
-			if ( com_fpsSync->integer && Cvar_VariableIntegerValue( "r_swapInterval" ) != 1 && ( gw_active || com_maxfpsUnfocused->integer <= 0 ) ) {
+			// any driver present-mode pacing is active
+			// (r_swapInterval >= 1, including Vulkan mailbox): two
+			// independent pacers at the same rate drift against each
+			// other and drop whole refresh slots.
+			if ( com_fpsSync->integer && Cvar_VariableIntegerValue( "r_swapInterval" ) < 1 && ( gw_active || com_maxfpsUnfocused->integer <= 0 ) ) {
 				if ( com_frameTime >= nextSyncCheck ) {
-					int rr = Sys_DisplayRefreshRate();
+					int rr = Sys_DisplayRefreshRateMilliHz();
 					if ( rr > 0 ) {
-						syncedFps = rr;
+						syncedMilliHz = rr;
+						syncWarned = qfalse;
+					} else if ( !syncWarned ) {
+						Com_Printf( S_COLOR_YELLOW "com_fpsSync: monitor refresh rate unavailable, falling back to com_maxfps\n" );
+						syncWarned = qtrue;
 					}
 					nextSyncCheck = com_frameTime + 1000;
 				}
-				if ( syncedFps > 0 ) {
-					fps = syncedFps;
+				if ( syncedMilliHz > 0 ) {
+					milliHz = syncedMilliHz;
 				}
 			}
 
-			if ( fps > 0 ) {
-				// fractional msec interval: 1000/fps is not integer
-				// (e.g. 240fps = 4.166ms, not 4ms = 250fps), so
-				// alternate between floor and ceil intervals with
-				// a Bresenham accumulator to hit the requested
-				// framerate exactly on average
-				if ( fps != lastFps ) {
-					fpsAcc = 0;	// accumulator is only valid for one fps value
-					lastFps = fps;
-				}
-				minMsec = 1000 / fps;
-				fpsAcc += 1000 % fps;
-				if ( fpsAcc >= fps ) {
-					fpsAcc -= fps;
-					minMsec++;
-				}
-			} else {
-				fpsAcc = 0;
-				lastFps = 0;
-				minMsec = 1;
+			if ( milliHz < 0 ) {
+				milliHz = 0;
 			}
-
-			timeVal = com_frameTime - lastTime;
-			bias += timeVal - minMsec;
-
-			if ( bias > minMsec )
-				bias = minMsec;
-
-			// Adjust minMsec if previous frame took too long to render so
-			// that framerate is stable at the requested value.
-			minMsec -= bias;
+			if ( milliHz > 2000000 ) {
+				milliHz = 2000000;
+			}
+			// microsecond period: fractional rates (59.94 Hz, 240 fps)
+			// are hit exactly, with no integer-msec Bresenham pattern
+			// and no bias accumulator to saturate/unwind after hitches
+			// or cap changes. Unlimited keeps the legacy 1ms floor.
+			pacePeriodUs = milliHz > 0 ? 1000000000LL / milliHz : 1000;
+			if ( pacePeriodUs < 500 ) {
+				pacePeriodUs = 500;
+			}
+			if ( milliHz != paceMilliHz ) {
+				paceMilliHz = milliHz;
+				paceDeadlineUs = Sys_Microseconds();
+			}
+			minMsec = (int)( ( pacePeriodUs + 500 ) / 1000 );
 		}
 #endif
 	}
 
 	// waiting for incoming packets
-	if ( noDelay == qfalse )
-	do {
+	if ( noDelay == qfalse ) {
+#ifndef DEDICATED
+		if ( !com_dedicated->integer && pacePeriodUs > 0 ) {
+			// client frame pacing: wait until the absolute microsecond
+			// deadline, sleeping in com_yieldCPU chunks (pumping events
+			// between chunks, as before) and yielding through the last
+			// 500us instead of busy-spinning on the render core
+			int64_t nowUs = Sys_Microseconds();
+
+			while ( nowUs < paceDeadlineUs ) {
+				int64_t remainUs = paceDeadlineUs - nowUs;
+
+				if ( gw_minimized ) {
+					NET_Sleep( remainUs > 1000000 ? 1000000 : (int)remainUs );
+				} else if ( remainUs > 500 ) {
+					// sleep/pump chunk: com_yieldCPU ms, floored at 1ms
+					// so yieldCPU=0 still polls events every ~1ms
+					const int64_t chunkUs = com_yieldCPU->integer > 0 ? (int64_t)com_yieldCPU->integer * 1000 : 1000;
+
+					if ( remainUs > chunkUs ) {
+						int evTime = Com_EventLoop();
+
+						Cbuf_Execute();
+						if ( !com_physicsThreaded && com_cl_running->integer ) {
+							CL_SendCmdAt( evTime );
+						}
+					}
+					{
+						int64_t sleepUs = remainUs - 500;
+
+						if ( sleepUs > chunkUs ) {
+							sleepUs = chunkUs;
+						}
+						if ( sleepUs > 0 ) {
+							NET_Sleep( (int)sleepUs );
+						} else {
+							Sys_YieldCPU();
+						}
+					}
+				} else {
+					Sys_YieldCPU();
+				}
+				nowUs = Sys_Microseconds();
+			}
+			// advance by exactly one period; on overrun (frame took
+			// longer than the period) drop missed beats and resync
+			// instead of bursting catch-up frames
+			paceDeadlineUs += pacePeriodUs;
+			nowUs = Sys_Microseconds();
+			if ( paceDeadlineUs <= nowUs ) {
+				paceDeadlineUs = nowUs + pacePeriodUs;
+			}
+		} else
+#endif
+		do {
 #ifdef DEDICATED
 		if ( com_sv_running->integer ) {
 			timeValSV = SV_SendQueuedPackets();
@@ -4940,6 +5044,7 @@ void Com_Frame( qboolean noDelay ) {
 #endif
 		NET_Sleep( sleepMsec * 1000 - 500 );
 	} while( Com_TimeVal( minMsec ) );
+	}
 
 	lastTime = com_frameTime;
 	com_frameTime = Com_EventLoop();
