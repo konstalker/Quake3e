@@ -487,6 +487,29 @@ CL_CgameSystemCalls
 The cgame module is making a system call
 ====================
 */
+enum { CG_PMOVE_FIXED = -1, CG_PMOVE_MSEC = -2 };
+
+static int CL_PmoveCvarHandle( const char *name ) {
+	if ( !Q_stricmp( name, "pmove_fixed" ) ) return CG_PMOVE_FIXED;
+	if ( !Q_stricmp( name, "pmove_msec" ) ) return CG_PMOVE_MSEC;
+	return 0;
+}
+
+static int CL_PmoveCvarValue( int handle ) {
+	// Shared movement commands already carry the desired steps. Do not let
+	// legacy Pmove round them again to a different millisecond grid.
+	return handle == CG_PMOVE_FIXED ? 0 : 8;
+}
+
+static void CL_UpdatePmoveCvar( vmCvar_t *cv, int handle ) {
+	int value = CL_PmoveCvarValue( handle );
+	if ( cv->integer != value || !cv->string[0] ) {
+		cv->modificationCount = (int)((unsigned)cv->modificationCount + 1);
+		cv->value = cv->integer = value;
+		Com_sprintf( cv->string, sizeof( cv->string ), "%d", value );
+	}
+}
+
 static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 	switch( args[0] ) {
 	case CG_PRINT:
@@ -498,31 +521,43 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 	case CG_MILLISECONDS:
 		return Sys_Milliseconds();
 	case CG_CVAR_REGISTER: {
-		int fixed, msec;
-		// The cgame reads pmove_* for local prediction. Keep the server's
-		// authoritative values in the shared cvars, but expose the client's
-		// independent cl_pmove_* step to this VM instead.
-		if ( !Q_stricmp( VMA(1), "pmove_fixed" ) || !Q_stricmp( VMA(1), "pmove_msec" ) ) {
-			CL_PmoveStep( &fixed, &msec );
-			Cvar_Register( VMA(1), VMA(2), !Q_stricmp( VMA(1), "pmove_fixed" ) ? va( "%d", fixed ) : va( "%d", msec ), args[4], cgvm->privateFlag );
+		int handle = CL_PmoveCvarHandle( VMA(2) );
+		if ( handle ) {
+			if ( args[1] ) {
+				vmCvar_t *cv = VMA(1);
+				if ( !cgvm->entryPoint ) VM_CHECKBOUNDS( cgvm, args[1], sizeof( *cv ) );
+				Com_Memset( cv, 0, sizeof( *cv ) );
+				cv->handle = handle;
+				CL_UpdatePmoveCvar( cv, handle );
+			}
 		} else {
 			Cvar_Register( VMA(1), VMA(2), VMA(3), args[4], cgvm->privateFlag );
 		}
 		return 0;
 	}
-	case CG_CVAR_UPDATE:
-		Cvar_Update( VMA(1), cgvm->privateFlag );
+	case CG_CVAR_UPDATE: {
+		vmCvar_t *cv = VMA(1);
+		if ( !cgvm->entryPoint ) VM_CHECKBOUNDS( cgvm, args[1], sizeof( *cv ) );
+		if ( cv && (cv->handle == CG_PMOVE_FIXED || cv->handle == CG_PMOVE_MSEC) )
+			CL_UpdatePmoveCvar( cv, cv->handle );
+		else
+			Cvar_Update( cv, cgvm->privateFlag );
 		return 0;
+	}
 	case CG_CVAR_SET:
-		// Local prediction settings are owned by the user, not the VM.
-		if ( !Q_stricmp( VMA(1), "cl_pmove_fixed" ) || !Q_stricmp( VMA(1), "cl_pmove_msec" ) )
-			return 0;
-		Cvar_SetSafe( VMA(1), VMA(2) );
+		if ( !CL_PmoveCvarHandle( VMA(1) ) )
+			Cvar_SetSafe( VMA(1), VMA(2) );
 		return 0;
-	case CG_CVAR_VARIABLESTRINGBUFFER:
+	case CG_CVAR_VARIABLESTRINGBUFFER: {
+		int handle = CL_PmoveCvarHandle( VMA(1) );
 		VM_CHECKBOUNDS( cgvm, args[2], args[3] );
-		Cvar_VariableStringBufferSafe( VMA(1), VMA(2), args[3], CVAR_PRIVATE );
+		if ( handle ) {
+			if ( args[3] > 0 ) Com_sprintf( VMA(2), args[3], "%d", CL_PmoveCvarValue( handle ) );
+		} else {
+			Cvar_VariableStringBufferSafe( VMA(1), VMA(2), args[3], CVAR_PRIVATE );
+		}
 		return 0;
+	}
 	case CG_ARGC:
 		return Cmd_Argc();
 	case CG_ARGV:
@@ -884,10 +919,9 @@ void CL_InitCGame( void ) {
 	Cbuf_NestedReset();
 
 	Com_Memset( &renderMotion, 0, sizeof( renderMotion ) );
-	cl_interpolation = Cvar_Get( "cl_interpolation", "1", CVAR_ARCHIVE_ND );
+	cl_interpolation = Cvar_Get( "cl_interpolation", "1", CVAR_ARCHIVE_ND | CVAR_PROTECTED );
 	Cvar_SetDescription( cl_interpolation, "Smooth rendered movement between command ticks without changing prediction or input." );
-	cl_interpolateEntities = Cvar_Get( "cl_interpolateEntities", "1", CVAR_ARCHIVE_ND );
-	Cvar_SetDescription( cl_interpolateEntities, "Resample uniquely identifiable world models at sub-millisecond render time." );
+
 
 	t1 = Sys_Milliseconds();
 

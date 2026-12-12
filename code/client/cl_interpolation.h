@@ -49,25 +49,10 @@ static void CL_MotionOffset( clMotion_t *m, unsigned time, const vec3_t origin, 
 	}
 }
 
-// Base cgame rounds command times UP to the pmove grid. Account for the
-// phase between grids even when the command clock starts off a tick boundary.
-static unsigned CL_ViewTick( const clCmdTiming_t *cmd, int pmove, int ageUs, int *lagUs ) {
-	unsigned stamp = cmd->lastStamp;
-	int lead = (pmove - stamp % pmove) % pmove;
-	int a = cmd->step, b = pmove;
-	while ( b ) {
-		int remainder = a % b;
-		a = b;
-		b = remainder;
-	}
-	// The smallest rounding lead is constant modulo gcd(step, pmove).
-	*lagUs = (cmd->step + lead - lead % a) * 1000 - ageUs;
-	return stamp + lead;
-}
-
 // refEntity_t has no entity number. Only follow models with a unique
 // signature in both scenes. A hash collision disables matching, not drawing.
 typedef struct {
+	refEntityType_t type;
 	int model, skin, skinNum, shader, flags;
 	clMotion_t motion;
 	unsigned scene;
@@ -83,12 +68,12 @@ static struct {
 	int count;
 	qboolean collecting;
 	clMotion_t view;
-	int cmdStep, pmove, clientNum, teleport, serverId;
+	int cmdRate, clientNum, teleport, serverId;
 	unsigned scene;
 	clModelMotion_t models[MAX_GENTITIES];
 } renderMotion;
 
-static cvar_t *cl_interpolation, *cl_interpolateEntities;
+static cvar_t *cl_interpolation;
 
 static void CL_ResetInterpolation( void ) {
 	renderMotion.view.valid = qfalse;
@@ -138,9 +123,10 @@ static void CL_OffsetEntity( refEntity_t *ent, const vec3_t offset ) {
 }
 
 static int CL_ModelSlot( const refEntity_t *ent ) {
-	if ( ent->reType != RT_MODEL || !ent->hModel || (ent->renderfx & (RF_FIRST_PERSON | RF_DEPTHHACK | RF_THIRD_PERSON)) )
+	if ( (unsigned)ent->reType >= RT_MAX_REF_ENTITY_TYPE || ent->reType == RT_PORTALSURFACE ||
+		(ent->renderfx & (RF_FIRST_PERSON | RF_DEPTHHACK | RF_CROSSHAIR)) )
 		return -1;
-	return ((unsigned)ent->hModel * 31 + (unsigned)ent->customSkin * 17 + ent->customShader) % MAX_GENTITIES;
+	return ((unsigned)ent->hModel * 31 + (unsigned)ent->customSkin * 17 + ent->customShader + (unsigned)ent->reType * 127) % MAX_GENTITIES;
 }
 
 static void CL_InterpolateModels( unsigned time ) {
@@ -148,8 +134,7 @@ static void CL_InterpolateModels( unsigned time ) {
 	byte used[MAX_GENTITIES] = { 0 };
 	unsigned scene = ++renderMotion.scene;
 
-	if ( !cl_interpolateEntities->integer )
-		return;
+
 	for ( i = 0; i < renderMotion.count; i++ ) {
 		slot = CL_ModelSlot( &renderMotion.queue[i].ent );
 		if ( slot >= 0 && used[slot] < 2 )
@@ -163,11 +148,12 @@ static void CL_InterpolateModels( unsigned time ) {
 		if ( slot < 0 || used[slot] != 1 )
 			continue;
 		m = &renderMotion.models[slot];
-		if ( scene - m->scene != 1 || m->model != ent->hModel || m->skin != ent->customSkin ||
+		if ( scene - m->scene != 1 || m->type != ent->reType || m->model != ent->hModel || m->skin != ent->customSkin ||
 			m->skinNum != ent->skinNum || m->shader != ent->customShader || m->flags != ent->renderfx ) {
 			m->motion.valid = qfalse;
 		}
 		m->scene = scene;
+		m->type = ent->reType;
 		m->model = ent->hModel;
 		m->skin = ent->customSkin;
 		m->skinNum = ent->skinNum;
@@ -184,34 +170,31 @@ static void CL_InterpolateView( refdef_t *view ) {
 	const clCmdTiming_t *cmd = &cl.cmdTiming;
 	const playerState_t *ps = &cl.snap.ps;
 	int age = (int)((unsigned)com_frameTime - cmd->time);
-	int pmoveFixed, pmoveMsec;
-	CL_PmoveStep( &pmoveFixed, &pmoveMsec );
-	int pmove = pmoveFixed ? pmoveMsec : 1;
+
+	int cadence = cmd->rate ? cmd->rate : 1000 / MAX( 1, cmd->step );
+	int delay = (999 + cadence) / cadence;
 	int teleport = ps->eFlags & EF_TELEPORT_BIT;
 	int lagUs, i;
-	unsigned tick;
 	vec3_t offset;
 
-	if ( pmove < 1 || pmove > 33 )
-		pmove = 1;
-	if ( renderMotion.cmdStep != cmd->step || renderMotion.pmove != pmove ||
+	if ( renderMotion.cmdRate != cadence ||
 		renderMotion.clientNum != ps->clientNum || renderMotion.teleport != teleport || renderMotion.serverId != cl.serverId ) {
 		CL_ResetInterpolation();
-		renderMotion.cmdStep = cmd->step;
-		renderMotion.pmove = pmove;
+		renderMotion.cmdRate = cadence;
 		renderMotion.clientNum = ps->clientNum;
 		renderMotion.teleport = teleport;
 		renderMotion.serverId = cl.serverId;
 	}
 	CL_InterpolateModels( view->time );
-	if ( age < -cmd->step || age > 2 * cmd->step || (ps->pm_flags & PMF_FOLLOW) ||
+	if ( !cmd->step || age < -cmd->step || age > 2 * cmd->step || (ps->pm_flags & PMF_FOLLOW) ||
 		ps->pm_type > PM_SPECTATOR || Cvar_VariableIntegerValue( "cg_nopredict" ) ||
 		Cvar_VariableIntegerValue( "cg_thirdPerson" ) || Cvar_VariableIntegerValue( "g_synchronousClients" ) ) {
 		renderMotion.view.valid = qfalse;
 		return;
 	}
-	tick = CL_ViewTick( cmd, pmove, age * 1000 + com_frameFractionUs, &lagUs );
-	CL_MotionOffset( &renderMotion.view, tick, view->vieworg, lagUs, offset );
+
+	lagUs = (delay - age) * 1000 - com_frameFractionUs;
+	CL_MotionOffset( &renderMotion.view, cmd->lastStamp, view->vieworg, lagUs, offset );
 	VectorAdd( view->vieworg, offset, view->vieworg );
 	for ( i = 0; i < renderMotion.count; i++ ) {
 		refEntity_t *ent = &renderMotion.queue[i].ent;

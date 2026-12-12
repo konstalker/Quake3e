@@ -2968,14 +2968,10 @@ static void CL_CheckUserinfo( void ) {
 }
 
 
-// Hand the nonblocking socket reader to the worker while we may block
-// in the driver. Only this thread dispatches the staged messages.
 static void CL_RenderFrame( void ) {
-	NET_SetRenderWait( qtrue );
 	Com_UnlockEngine();
 	SCR_UpdateScreen();
 	Com_LockEngine();
-	NET_SetRenderWait( qfalse );
 }
 
 /*

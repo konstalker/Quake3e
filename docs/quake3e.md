@@ -58,8 +58,9 @@ It is based on ioquake3-r1160 (latest non-SDL revision) with upstream patches an
 <li><a href="#video-pipe"><b>\video-pipe</b></a>&nbsp;<font color=silver>&lt;filename&gt;</font> - redirect captured video to ffmpeg input pipe and save encoded file as &lt;filename&gt;</li>
 <li><a href="#arr"><b>\r_renderWidth</b> &amp; <b>\r_renderHeight</b></a> - arbitrary resolution rendering, requires <b><a href="#r_fbo">\r_fbo 1</a></b></li>
 <li><b>\cl_conColor [RRR GGG BBB AAA]</b> - custom console color, <u>non-archived, use <b>\seta</b> command to set archive flag and store in config</u></li>
-<li><b>\cl_interpolation</b> <font color=silver>0|<b>1</b></font> - smooth first-person translation and attached models between movement samples. Uses elapsed time, not a fixed render/physics FPS ratio. Leaves aim angles and user commands unchanged. Disable for mods with custom prediction or camera smoothing.</li>
-<li><b>\cl_interpolateEntities</b> <font color=silver>0|<b>1</b></font> - with cl_interpolation enabled, smooth the integer-millisecond scene clock for uniquely identifiable world models. Skips ambiguous models and effects. Does not change network snapshot timing.</li>
+<li><b>\cl_cmdFPS</b> (50–1000, default 500) - client scheduler frequency, independent of render FPS and server tick rate.</li>
+<li><b>\pmove_FPS</b> (default 125) - movement command rate for both prediction and the server. Use 0 for cl_cmdFPS, or 30–1000 capped at cl_cmdFPS. At 500/250 one movement command covers two scheduler iterations. Input events accumulate between commands. This does not override server or mod movement rules.</li>
+<li><b>\cl_interpolation</b> (default 1) - smooth first-person translation, attached models, and identifiable scene entities with one switch. Leaves aim angles, user commands, and snapshots unchanged. Ambiguous submissions and effects without an identity retain the mod's original rendering.</li>
 <li><b>\cl_autoNudge</b> <font color=silver>[<b>0</b>..1]</font> - automatic time nudge that uses your average ping as the time nudge, values:<br>
 &nbsp;&nbsp; 0 - use fixed <b>\cl_timeNudge</b><br>
 &nbsp;&nbsp; (0..1] - factor of median average ping to use as timenudge

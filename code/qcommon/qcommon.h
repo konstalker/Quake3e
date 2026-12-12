@@ -215,9 +215,6 @@ const char	*NET_AdrToStringwPort( const netadr_t *a );
 int         NET_StringToAdr( const char *s, netadr_t *a, netadrtype_t family );
 #ifndef DEDICATED
 qboolean	NET_GetLoopPacket( netsrc_t sock, netadr_t *net_from, msg_t *net_message );
-void NET_SetRenderWait( qboolean waiting );
-void NET_StagePackets( void );
-void NET_CancelStaging( void );
 #endif
 #ifdef USE_IPV6
 void		NET_JoinMulticast6( void );
@@ -1189,9 +1186,8 @@ void CL_ResetOldGame( void );
 void CL_Shutdown( const char *finalmsg, qboolean quit );
 void CL_Frame( int msec, int realMsec );
 void CL_SendCmdAt( int now ); // fixed-step commands through now (Sys_Milliseconds domain)
-int CL_CmdMsec( void );
-void CL_PmoveStep( int *fixed, int *msec );
-int Com_PhysicsFPS( void ); // command scheduler wakeups/sec, not usercmd count
+int CL_CmdFPS( void );
+
 void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta );
 qboolean CL_GameCommand( void );
 void CL_KeyEvent (int key, qboolean down, unsigned time);

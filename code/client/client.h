@@ -83,7 +83,7 @@ typedef struct {
 	int		p_realtime;			// Sys_Milliseconds() when packet was sent (wall clock, for ping)
 } outPacket_t;
 
-// Engine-private history: keep a full second even at cl_cmdMsec 1. The
+// Engine-private history: keep a full second even at 1000 command FPS. The
 // cgame's CMD_BACKUP and the packet format are independent of this ring.
 #define CL_CMD_BACKUP		1024
 #define CL_CMD_MASK			(CL_CMD_BACKUP - 1)
@@ -91,7 +91,7 @@ typedef struct {
 typedef struct {
 	qboolean	running;
 	unsigned	time, lastNow;	// local cmd boundary and last clock observation
-	int			step;
+	int			step, rate, phase;
 	qboolean	haveSnapshot;
 	int			snapNum, snapFlags;
 	unsigned	snapTime;
@@ -102,6 +102,7 @@ typedef struct {
 	int			packetAcc;
 	unsigned	lastPacketTime;
 } clCmdTiming_t;
+
 
 #define CL_MOUSE_QUEUE_SIZE	256	// one sample per ms plus headroom for catch-up
 
@@ -168,6 +169,7 @@ typedef struct {
 	int			parseEntitiesNum;	// index (not anded off) into cl_parse_entities[]
 
 	clCmdTiming_t cmdTiming;
+
 	int			joystickAxis[MAX_JOYSTICK_AXIS];	// set by joystick events
 
 	// cgame communicates a few values to the client system

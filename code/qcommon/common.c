@@ -142,7 +142,7 @@ qboolean com_protocolCompat;
 #ifndef DEDICATED
 cvar_t	*com_maxfps;
 cvar_t	*com_fpsSync;
-cvar_t	*com_physicsFPS;
+
 cvar_t	*com_maxfpsUnfocused;
 cvar_t	*com_yieldCPU;
 cvar_t	*com_timedemo;
@@ -391,9 +391,6 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 	Com_LockEngine();
 
 	com_errorEntered = qtrue;
-#ifndef DEDICATED
-	NET_CancelStaging(); // longjmp can bypass the normal renderer handoff
-#endif
 
 	Cvar_SetIntegerValue( "com_errorCode", code );
 
@@ -4286,8 +4283,7 @@ void Com_Init( char *commandLine ) {
 	com_frameStats = Cvar_Get( "com_frameStats", "0", CVAR_TEMP );
 	Cvar_CheckRange( com_frameStats, "0", "1", CV_INTEGER );
 	Cvar_SetDescription( com_frameStats, "Report frame times, pacing, lock waits, packet polls, command batches and GPU driver waits once per second." );
-	com_physicsFPS = Cvar_Get( "com_physicsFPS", "0", CVAR_ROM );
-	Cvar_SetDescription( com_physicsFPS, "Measured command scheduler wakeups/sec, not the number of usercmds or server ticks. Read-only." );
+
 	com_maxfpsUnfocused = Cvar_Get( "com_maxfpsUnfocused", "60", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_maxfpsUnfocused, "0", "1000", CV_INTEGER );
 	Cvar_SetDescription( com_maxfpsUnfocused, "Sets maximum frames per second in unfocused game window." );
@@ -4657,15 +4653,6 @@ void Com_FrameInit( void )
 }
 
 
-static int com_physicsFPSValue;
-
-int Com_PhysicsFPS( void ) {
-	int result;
-	Com_LockEngine();
-	result = com_physicsFPSValue;
-	Com_UnlockEngine();
-	return result;
-}
 
 #ifndef DEDICATED
 #include "frame_pacing.h"
@@ -4762,15 +4749,15 @@ static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late,
 // The command and server schedules run on one worker, but neither period
 // is rounded to a multiple of the other (e.g. 50 ms server, 4 ms input).
 typedef struct {
-	int64_t nextCmd, lastTick, fpsStart;
-	int cmdPeriod, wakeups;
+	framePacer_t commands;
+	int64_t lastTick;
 	qboolean background;
 } physicsClock_t;
 
 static physicsClock_t physics;
 
 static int64_t Com_PhysicsStep( void ) {
-	int ticks = 0, period;
+	int ticks = 0;
 	int64_t now, start, nextTick = 0, wake;
 
 	Com_LockEngine();
@@ -4786,32 +4773,18 @@ static int64_t Com_PhysicsStep( void ) {
 	// drained into the server below and consumed by the ticks that follow,
 	// instead of waiting a whole server interval. Server load therefore
 	// cannot delay input generation either.
-	period = CL_CmdMsec() * 1000;
-	if ( period != physics.cmdPeriod ) {
-		physics.nextCmd = now;
-		physics.cmdPeriod = period;
-	}
-	if ( now >= physics.nextCmd ) {
+	Frame_SetRate( &physics.commands, CL_CmdFPS() * 1000, now );
+	if ( now >= physics.commands.deadline ) {
 		if ( com_measureLocks ) {
 			if ( simStats.lastStep )
 				Com_Sample( &simStats.interval, now - simStats.lastStep );
 			simStats.lastStep = now;
 		}
-		if ( !physics.fpsStart ) {
-			physics.fpsStart = now;
-		} else {
-			physics.wakeups++;
-			if ( now - physics.fpsStart >= 1000000 ) {
-				com_physicsFPSValue = (int)((physics.wakeups * 1000000LL + (now - physics.fpsStart) / 2) / (now - physics.fpsStart));
-				physics.wakeups = 0;
-				physics.fpsStart = now;
-			}
-		}
+
 		if ( com_cl_running->integer ) {
-			NET_StagePackets();
 			CL_SendCmdAt( Sys_Milliseconds() );
 		}
-		physics.nextCmd = Frame_NextStep( physics.nextCmd, Sys_Microseconds(), period );
+		Frame_Advance( &physics.commands, Sys_Microseconds() );
 	}
 
 	if ( !com_sv_running->integer ) {
@@ -4857,7 +4830,7 @@ static int64_t Com_PhysicsStep( void ) {
 			com_lockWaitUs = 0;
 		}
 	}
-	wake = physics.nextCmd;
+	wake = physics.commands.deadline;
 	if ( nextTick && nextTick < wake )
 		wake = nextTick;
 	Com_UnlockEngine();
@@ -5149,10 +5122,7 @@ void Com_Frame( qboolean noDelay ) {
 
 	Com_LockEngine();
 	NET_FlushPacketQueue( 0 );
-#ifndef DEDICATED
-	if ( com_physicsFPS->integer != com_physicsFPSValue )
-		Cvar_SetIntegerValue( "com_physicsFPS", com_physicsFPSValue );
-#endif
+
 	gameMsec = time_game;
 	time_game = 0;
 	Cbuf_Wait();
@@ -5177,8 +5147,8 @@ void Com_Frame( qboolean noDelay ) {
 #endif
 		cl -= time_frontend + time_backend;
 
-		Com_Printf ("frame:%i all:%3i sv:%3i ev:%3i cl:%3i gm:%3i rf:%3i bk:%3i ph:%i\n",
-					 com_frameNumber, all, sv, ev, cl, gameMsec, time_frontend, time_backend, Com_PhysicsFPS() );
+		Com_Printf ("frame:%i all:%3i sv:%3i ev:%3i cl:%3i gm:%3i rf:%3i bk:%3i\n",
+					 com_frameNumber, all, sv, ev, cl, gameMsec, time_frontend, time_backend );
 	}
 
 	//

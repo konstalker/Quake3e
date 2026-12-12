@@ -438,6 +438,12 @@ void CL_SystemInfoChanged( qboolean onlyGame ) {
 			continue; // already processed
 		}
 
+		// Movement scheduling is local; cgame gets its settings through the VM bridge.
+		if ( !Q_stricmp( key, "pmove_fixed" ) || !Q_stricmp( key, "pmove_msec" ) || !Q_stricmp( key, "pmove_FPS" ) ||
+			!Q_stricmp( key, "cl_cmdFPS" ) || !Q_stricmp( key, "cl_interpolation" ) ) {
+			continue;
+		}
+
 		if ( ( cvar_flags = Cvar_Flags( key ) ) == CVAR_NONEXISTENT )
 			Cvar_Get( key, value, CVAR_SERVER_CREATED | CVAR_ROM );
 		else
@@ -446,7 +452,7 @@ void CL_SystemInfoChanged( qboolean onlyGame ) {
 			if ( !(cvar_flags & ( CVAR_SYSTEMINFO | CVAR_SERVER_CREATED | CVAR_USER_CREATED ) ) )
 			{
 #ifndef STANDALONE
-				if ( Q_stricmp( key, "g_synchronousClients" ) && Q_stricmp( key, "pmove_fixed" ) && Q_stricmp( key, "pmove_msec" ) )
+				if ( Q_stricmp( key, "g_synchronousClients" ) )
 #endif
 				{
 					Com_Printf( S_COLOR_YELLOW "WARNING: server is not allowed to set %s=%s\n", key, value );

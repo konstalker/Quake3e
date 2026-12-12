@@ -26,32 +26,21 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 // Local windows use the event clock, not the render frame time. Subtract
 // unsigned timestamps before comparing so the millisecond clock can wrap.
-#define CL_CMD_DEFAULT_MSEC	4
+#define CL_CMD_DEFAULT_FPS	500
 #define CL_CMD_MAX_CATCHUP_MSEC	200
 #define CL_CMD_RESYNC_MSEC		200	// tolerate ordinary snapshot jitter
 
-static cvar_t	*cl_cmdMsec;
-static cvar_t	*cl_pmoveFixed, *cl_pmoveMsec;
+static cvar_t	*cl_cmdFPS;
+static cvar_t	*cl_pmoveFPS;
 
-int CL_CmdMsec( void ) {
-	int	v = cl_cmdMsec ? cl_cmdMsec->integer : CL_CMD_DEFAULT_MSEC;
-
-	if ( v < 1 )
-		v = 1;
-	if ( v > 20 )
-		v = 20;
-	return v;
+int CL_CmdFPS( void ) {
+	return cl_cmdFPS ? cl_cmdFPS->integer : CL_CMD_DEFAULT_FPS;
 }
 
-// Client prediction has its own step. Server pmove_* values describe the
-// authoritative simulation and must not overwrite these local settings.
-void CL_PmoveStep( int *fixed, int *msec ) {
-	*fixed = cl_pmoveFixed ? cl_pmoveFixed->integer : 1;
-	*msec = cl_pmoveMsec ? cl_pmoveMsec->integer : 8;
-	if ( *msec < 1 )
-		*msec = 1;
-	if ( *msec > 33 )
-		*msec = 33;
+static int CL_PmoveFPS( void ) {
+	int fps = cl_pmoveFPS ? cl_pmoveFPS->integer : 125;
+	int backend = CL_CmdFPS();
+	return fps ? MIN( backend, MAX( 30, fps ) ) : backend;
 }
 
 /*
@@ -210,10 +199,10 @@ static void IN_KeyUp( kbutton_t *b ) {
 		// the portion already sampled while the key was still held.
 		return;
 	} else {
-		msec = CL_CmdMsec() / 2;
+		msec = 500 / CL_PmoveFPS();
 	}
 
-	step = CL_CmdMsec();
+	step = (999 + CL_PmoveFPS()) / CL_PmoveFPS();
 	b->msec = msec >= step - b->msec ? step : b->msec + msec;
 }
 
@@ -858,7 +847,8 @@ batch; each command is stamped at its own window end, not the pump time.
 static void CL_CreateNewCommandsAt( unsigned now ) {
 	clCmdTiming_t *t = &cl.cmdTiming;
 	unsigned offset;
-	int i, count, limit, dropped = 0;
+	int i, limit, dropped = 0, rate = CL_PmoveFPS();
+	unsigned count, skip = 0;
 	int minDelta = 0, maxDelta = 0;
 
 	if ( !t->running || (int)(now - t->lastNow) < 0 || (int)(now - t->time) < 0 ) {
@@ -869,6 +859,8 @@ static void CL_CreateNewCommandsAt( unsigned now ) {
 		}
 		t->time = t->lastPacketTime = cl.mouse.lastTime = now;
 		t->packetAcc = 0;
+		t->phase = 0;
+
 		if ( t->haveStamp ) {
 			t->serverDelta = t->lastStamp - now;
 		} else {
@@ -877,14 +869,18 @@ static void CL_CreateNewCommandsAt( unsigned now ) {
 		}
 		t->running = qtrue;
 	}
+	if ( t->rate != rate ) {
+		t->rate = rate;
+		t->phase = 0;
+	}
 	t->lastNow = now;
-	t->step = CL_CmdMsec();
-	count = (now - t->time) / t->step;
-	limit = CL_CMD_MAX_CATCHUP_MSEC / t->step;
-	if ( count > limit ) {
-		// Discard the oldest whole windows, preserving the sub-step remainder.
-		dropped = (count - limit) * t->step;
-		count = limit;	// at most 200 commands even at the minimum step
+	// The worker polls at cl_cmdFPS. Only complete movement windows
+	// consume queued input and advance the shared usercmd history.
+	count = (((uint64_t)(now - t->time) + 1) * rate - 1 - t->phase) / 1000;
+	limit = CL_CMD_MAX_CATCHUP_MSEC * rate / 1000;
+	if ( count > (unsigned)limit ) {
+		skip = count - limit;
+		dropped = ((uint64_t)skip * 1000 + t->phase) / rate;
 	}
 
 	CL_UpdateCmdClock( now, dropped );
@@ -904,14 +900,18 @@ static void CL_CreateNewCommandsAt( unsigned now ) {
 		} else if ( drift < -dropped ) {
 			// The server may have simulated less than our catch-up budget.
 			// Keep only complete windows newer than the last generated stamp.
-			unsigned end = t->time + dropped + count * t->step;
-			int span = (int)(end + offset - t->lastStamp);
-			int keep = span > 0 ? span / t->step : 0;
-			dropped += (count - keep) * t->step;
-			count = keep;
+			while ( skip < count ) {
+				unsigned end = t->time + ((uint64_t)(skip + 1) * 1000 + t->phase) / rate;
+				if ( (int)(end + offset - t->lastStamp) > 0 )
+					break;
+				skip++;
+			}
+			dropped = ((uint64_t)skip * 1000 + t->phase) / rate;
 		}
 	}
 	t->time += dropped;
+	t->phase = ((uint64_t)skip * 1000 + t->phase) % rate;
+	count -= skip;
 	if ( dropped > INT_MAX - t->pendingDropped ) {
 		t->pendingDropped = INT_MAX;
 	} else {
@@ -920,10 +920,13 @@ static void CL_CreateNewCommandsAt( unsigned now ) {
 	if ( !count ) {
 		return;
 	}
-	for ( i = 0; i < count; i++ ) {
+	for ( i = 0; i < (int)count; i++ ) {
 		unsigned stamp;
 		int delta;
 
+		t->phase += 1000;
+		t->step = t->phase / rate;
+		t->phase %= rate;
 		t->time += t->step;
 		stamp = t->time + offset;
 		delta = (int)(stamp - t->lastStamp);
@@ -940,7 +943,8 @@ static void CL_CreateNewCommandsAt( unsigned now ) {
 		cl.cmdNumber = (int)((unsigned)cl.cmdNumber + 1);
 		cl.cmds[cl.cmdNumber & CL_CMD_MASK] = CL_CreateCmd();
 
-		if ( CL_PacketDue( i == count - 1 ) ) {
+
+		if ( CL_PacketDue( i == (int)count - 1 ) ) {
 			CL_WritePacket( 0 );
 		}
 	}
@@ -1145,7 +1149,7 @@ Builds fixed-step usercmds up to "now" and sends due packets
 Com_PhysicsStep on the physics thread (and, as a fallback if
 that thread could not be created, from the Com_Frame wait-loop
 pump with the current event time), so gameplay network traffic
-runs on the cl_cmdMsec cadence even between rendered frames.
+runs on the cl_cmdFPS cadence even between rendered frames.
 While connecting (no gamestate, hence no cmd steps) packets
 are still sent at the old realtime-based retransmit cadence.
 =================
@@ -1263,16 +1267,14 @@ void CL_InitInput( void ) {
 	cl_anglespeedkey = Cvar_Get( "cl_anglespeedkey", "1.5", 0 );
 	Cvar_SetDescription( cl_anglespeedkey, "Set the speed that the direction keys (not mouse) change the view angle." );
 
-	cl_cmdMsec = Cvar_Get ("cl_cmdMsec", "4", CVAR_ARCHIVE_ND );
-	Cvar_CheckRange( cl_cmdMsec, "1", "20", CV_INTEGER );
-	Cvar_SetDescription( cl_cmdMsec, "Fixed timestep (msec) for generating usercmds and sampling keys/mouse, independent of the render framerate. Lower values give finer physics steps but more commands to send." );
+	cl_cmdFPS = Cvar_Get( "cl_cmdFPS", "500", CVAR_ARCHIVE_ND | CVAR_PROTECTED );
+	Cvar_CheckRange( cl_cmdFPS, "50", "1000", CV_INTEGER );
+	Cvar_SetDescription( cl_cmdFPS, "Client scheduler frequency, independent of render FPS." );
 
-	cl_pmoveFixed = Cvar_Get( "cl_pmove_fixed", "1", CVAR_ARCHIVE_ND );
-	Cvar_CheckRange( cl_pmoveFixed, "0", "1", CV_INTEGER );
-	Cvar_SetDescription( cl_pmoveFixed, "Use a fixed local prediction step, independent of the render framerate and server pmove settings." );
-	cl_pmoveMsec = Cvar_Get( "cl_pmove_msec", "8", CVAR_ARCHIVE_ND );
-	Cvar_CheckRange( cl_pmoveMsec, "1", "33", CV_INTEGER );
-	Cvar_SetDescription( cl_pmoveMsec, "Local prediction step in milliseconds. The server remains authoritative and may correct mismatches." );
+
+	cl_pmoveFPS = Cvar_Get( "pmove_FPS", "125", CVAR_ARCHIVE_ND | CVAR_PROTECTED );
+	Cvar_CheckRange( cl_pmoveFPS, "0", "1000", CV_INTEGER );
+	Cvar_SetDescription( cl_pmoveFPS, "Movement commands per second for prediction and server, capped at cl_cmdFPS. 0 uses cl_cmdFPS; minimum positive rate is 30." );
 
 	cl_maxpackets = Cvar_Get ("cl_maxpackets", "125", CVAR_ARCHIVE );
 	Cvar_CheckRange( cl_maxpackets, "15", "125", CV_INTEGER );
