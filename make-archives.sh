@@ -149,12 +149,49 @@ package_linux() {
 	make_zip "$LINUX_STAGE" "$OUT_DIR/quake3e-linux.zip"
 }
 
+# Проверяет импорты DLL у Windows-бинарников: exe должен зависеть только от
+# системных DLL Windows. Чужая DLL (например zlib1.dll от динамического -lz)
+# на чистой Windows без MSYS2 даёт ошибку загрузчика ещё до запуска игры.
+check_windows_dlls() {
+	local objdump_cmd=""
+	if command -v x86_64-w64-mingw32-objdump >/dev/null 2>&1; then
+		objdump_cmd="x86_64-w64-mingw32-objdump"
+	elif command -v objdump >/dev/null 2>&1; then
+		objdump_cmd="objdump"
+	else
+		echo "Предупреждение: не найден objdump, пропускаю проверку DLL-импортов" >&2
+		return 0
+	fi
+	# Системные DLL Windows (+ UCRT api-ms-win-*), которые можно не поставлять.
+	local system_dlls=" advapi32.dll bcrypt.dll comctl32.dll crypt32.dll gdi32.dll iphlpapi.dll kernel32.dll msvcrt.dll ntdll.dll ole32.dll sechost.dll shell32.dll ucrtbase.dll user32.dll winmm.dll ws2_32.dll wsock32.dll "
+	local exe dll lower bad=""
+	for exe in "$@"; do
+		for dll in $("$objdump_cmd" -p "$exe" 2>/dev/null | awk '/DLL Name:/ {print $3}'); do
+			lower="$(printf '%s' "$dll" | tr '[:upper:]' '[:lower:]')"
+			case "$lower" in
+			api-ms-win-*|ext-ms-win-*) continue ;;
+			esac
+			case "$system_dlls" in
+			*" $lower "*) ;;
+			*) bad="$bad $dll ($(basename "$exe"))" ;;
+			esac
+		done
+	done
+	if [ -n "$bad" ]; then
+		die "Windows-бинарники импортируют несистемные DLL:$bad
+    Положите DLL рядом с exe или залинкуйте библиотеку статически
+    (для zlib: -Wl,-Bstatic -lz -Wl,-Bdynamic, см. Makefile)."
+	fi
+	echo "==> Проверка DLL-импортов: только системные DLL Windows"
+}
+
 package_windows() {
 	echo "==> Подготовка $WINDOWS_STAGE"
 	rm -rf "$WINDOWS_STAGE"
 	mkdir -p "$WINDOWS_STAGE"
 	copy_bin "$WINDOWS_BIN_DIR/quake3e-opengl.x64.exe" "$WINDOWS_STAGE/quake3e-opengl.x64.exe" x86_64-w64-mingw32-strip
 	copy_bin "$WINDOWS_BIN_DIR/quake3e-vulkan.x64.exe" "$WINDOWS_STAGE/quake3e-vulkan.x64.exe" x86_64-w64-mingw32-strip
+	check_windows_dlls "$WINDOWS_STAGE/quake3e-opengl.x64.exe" "$WINDOWS_STAGE/quake3e-vulkan.x64.exe"
 	make_zip "$WINDOWS_STAGE" "$OUT_DIR/quake3e-windows.zip"
 }
 

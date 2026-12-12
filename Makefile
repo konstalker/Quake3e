@@ -493,7 +493,16 @@ ifdef MINGW
     else
       CLIENT_LDFLAGS += -L$(MOUNT_DIR)/libcurl/windows/mingw/lib64
     endif
-    CLIENT_LDFLAGS += -lcurl -lz -lcrypt32
+    # Bundled static libcurl needs zlib symbols (inflate/deflate). Plain -lz
+    # picks libz.dll.a and adds a zlib1.dll import, which is not shipped and
+    # makes the exe fail to start on a clean Windows (loader error before
+    # main). Link zlib statically when a static libz.a is available.
+    MINGW_STATIC_ZLIB := $(shell $(CC) -print-file-name=libz.a 2>/dev/null)
+    ifneq ($(filter-out libz.a,$(MINGW_STATIC_ZLIB)),)
+      CLIENT_LDFLAGS += -lcurl -Wl,-Bstatic -lz -Wl,-Bdynamic -lcrypt32
+    else
+      CLIENT_LDFLAGS += -lcurl -lz -lcrypt32
+    endif
   endif
 
   ifeq ($(USE_OGG_VORBIS),1)

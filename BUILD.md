@@ -35,6 +35,8 @@ Build with either `make ARCH=x86` or `make ARCH=x86_64` commands depending on yo
 
 `make install DESTDIR=<path_to_game_files>`
 
+The resulting executables are self-contained: libcurl is linked statically and zlib is linked statically (`-Wl,-Bstatic -lz -Wl,-Bdynamic`) whenever a static `libz.a` is available, so no `zlib1.dll` (or MSYS2/MinGW runtime DLLs) need to be shipped alongside the exe. If your toolchain has no static `libz.a`, the build falls back to dynamic `-lz` and you must copy `zlib1.dll` next to the exe yourself.
+
 ---
 
 ### generic/ubuntu linux/bsd
