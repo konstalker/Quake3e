@@ -36,20 +36,72 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 Sys_Milliseconds
 ================
 */
+int Sys_MillisecondsFraction( int *fractionUs )
+{
+	int64_t us = Sys_Microseconds();
+	if ( fractionUs )
+		*fractionUs = us % 1000;
+	return (int)( us / 1000 );
+}
+
 int Sys_Milliseconds( void )
 {
-	static qboolean	initialized = qfalse;
-	static DWORD sys_timeBase;
-	int	sys_curtime;
+	return Sys_MillisecondsFraction( NULL );
+}
 
-	if ( !initialized ) {
-		sys_timeBase = timeGetTime();
-		initialized = qtrue;
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+// A second SetWaitableTimer on a shared handle would replace the first wait.
+#ifdef _MSC_VER
+static __declspec(thread) HANDLE sleepTimer;
+#else
+static __thread HANDLE sleepTimer;
+#endif
+
+static HANDLE Sys_CreateSleepTimer( void )
+{
+	typedef HANDLE (WINAPI *createTimerEx_t)( LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD );
+	HMODULE kernel = GetModuleHandle( T( "kernel32.dll" ) );
+	createTimerEx_t createTimerEx = kernel ? (createTimerEx_t)GetProcAddress( kernel, "CreateWaitableTimerExW" ) : NULL;
+
+	// The entry point predates support for the high-resolution flag.
+	if ( createTimerEx ) {
+		HANDLE timer = createTimerEx( NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE );
+		if ( timer )
+			return timer;
 	}
+	return CreateWaitableTimer( NULL, FALSE, NULL );
+}
 
-	sys_curtime = timeGetTime() - sys_timeBase;
+void Sys_CloseSleepTimer( void )
+{
+	if ( sleepTimer ) {
+		CloseHandle( sleepTimer );
+		sleepTimer = NULL;
+	}
+}
 
-	return sys_curtime;
+void Sys_SleepUs( int usec )
+{
+	LARGE_INTEGER due;
+	DWORD msec;
+
+	if ( usec <= 0 )
+		return;
+
+	msec = ( (DWORD)usec + 999 ) / 1000;
+	if ( !sleepTimer )
+		sleepTimer = Sys_CreateSleepTimer();
+
+	due.QuadPart = -(LONGLONG)usec * 10; // relative, in 100 ns units
+	if ( sleepTimer && SetWaitableTimer( sleepTimer, &due, 0, NULL, NULL, FALSE ) &&
+		WaitForSingleObject( sleepTimer, msec + 1 ) != WAIT_FAILED )
+		return;
+
+	Sleep( msec );
 }
 
 
@@ -64,6 +116,8 @@ struct sysMutex_s {
 
 struct sysThread_s {
 	HANDLE	handle;
+	sysThreadFunc_t	func;
+	void	*data;
 };
 
 sysMutex_t *Sys_CreateMutex( void ) {
@@ -92,6 +146,14 @@ void Sys_UnlockMutex( sysMutex_t *m ) {
 	LeaveCriticalSection( &m->cs );
 }
 
+static DWORD WINAPI Sys_ThreadMain( void *arg ) {
+	sysThread_t *t = arg;
+	int result = t->func( t->data );
+
+	Sys_CloseSleepTimer();
+	return (DWORD)result;
+}
+
 sysThread_t *Sys_CreateThread( const char *name, sysThreadFunc_t func, void *data ) {
 	sysThread_t	*t;
 
@@ -100,7 +162,9 @@ sysThread_t *Sys_CreateThread( const char *name, sysThreadFunc_t func, void *dat
 	if ( !t ) {
 		return NULL;
 	}
-	t->handle = CreateThread( NULL, 0, (LPTHREAD_START_ROUTINE)func, data, 0, NULL );
+	t->func = func;
+	t->data = data;
+	t->handle = CreateThread( NULL, 0, Sys_ThreadMain, t, 0, NULL );
 	if ( !t->handle ) {
 		free( t );
 		return NULL;

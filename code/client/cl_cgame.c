@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // cl_cgame.c  -- client system interaction with client game
 
 #include "client.h"
+#include "cl_interpolation.h"
 
 #include "../botlib/botlib.h"
 
@@ -57,20 +58,20 @@ CL_GetUserCmd
 ====================
 */
 static qboolean CL_GetUserCmd( int cmdNumber, usercmd_t *ucmd ) {
-	// cmds[cmdNumber] is the last properly generated command
+	int age = (int)((unsigned)cl.cmdNumber - cmdNumber);
 
 	// can't return anything that we haven't created yet
-	if ( cl.cmdNumber - cmdNumber < 0 ) {
+	if ( age < 0 ) {
 		Com_Error( ERR_DROP, "CL_GetUserCmd: cmdNumber (%i) > cl.cmdNumber (%i)", cmdNumber, cl.cmdNumber );
 	}
 
 	// the usercmd has been overwritten in the wrapping
 	// buffer because it is too far out of date
-	if ( cl.cmdNumber - cmdNumber >= CMD_BACKUP ) {
+	if ( age >= CL_CMD_BACKUP ) {
 		return qfalse;
 	}
 
-	*ucmd = cl.cmds[ cmdNumber & CMD_MASK ];
+	*ucmd = cl.cmds[ cmdNumber & CL_CMD_MASK ];
 
 	return qtrue;
 }
@@ -321,12 +322,20 @@ rescan:
 	}
 
 	if ( !strcmp( cmd, "map_restart" ) ) {
+		int i;
+
 		// clear notify lines and outgoing commands before passing
 		// the restart to the cgame
 		Con_ClearNotify();
 		// reparse the string, because Con_ClearNotify() may have done another Cmd_TokenizeString()
 		Cmd_TokenizeString( s );
 		Com_Memset( cl.cmds, 0, sizeof( cl.cmds ) );
+		Com_Memset( &cl.cmdTiming, 0, sizeof( cl.cmdTiming ) );
+		Com_Memset( &cl.mouse, 0, sizeof( cl.mouse ) );
+		// Keep the cgame's sequence number, but never resend cleared slots.
+		for ( i = 0; i < PACKET_BACKUP; i++ ) {
+			cl.outPackets[i].p_cmdNumber = cl.cmdNumber;
+		}
 		cls.lastVidRestart = Sys_Milliseconds(); // hack for OSP mod
 		return qtrue;
 	}
@@ -626,10 +635,11 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		re.RegisterFont( VMA(1), args[2], VMA(3));
 		return 0;
 	case CG_R_CLEARSCENE:
+		renderMotion.count = 0;
 		re.ClearScene();
 		return 0;
 	case CG_R_ADDREFENTITYTOSCENE:
-		re.AddRefEntityToScene( VMA(1), qfalse );
+		CL_SubmitEntity( VMA(1), qfalse );
 		return 0;
 	case CG_R_ADDPOLYTOSCENE:
 		re.AddPolyToScene( args[1], args[2], VMA(3), 1 );
@@ -646,7 +656,7 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		re.AddAdditiveLightToScene( VMA(1), VMF(2), VMF(3), VMF(4), VMF(5) );
 		return 0;
 	case CG_R_RENDERSCENE:
-		re.RenderScene( VMA(1) );
+		CL_SubmitScene( VMA(1) );
 		return 0;
 	case CG_R_SETCOLOR:
 		re.SetColor( VMA(1) );
@@ -789,7 +799,7 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 
 	// engine extensions
 	case CG_R_ADDREFENTITYTOSCENE2:
-		re.AddRefEntityToScene( VMA(1), qtrue );
+		CL_SubmitEntity( VMA(1), qtrue );
 		return 0;
 
 	case CG_R_ADDLINEARLIGHTTOSCENE:
@@ -859,6 +869,12 @@ void CL_InitCGame( void ) {
 	vmInterpret_t		interpret;
 
 	Cbuf_NestedReset();
+
+	Com_Memset( &renderMotion, 0, sizeof( renderMotion ) );
+	cl_interpolation = Cvar_Get( "cl_interpolation", "1", CVAR_ARCHIVE_ND );
+	Cvar_SetDescription( cl_interpolation, "Smooth rendered movement between command ticks without changing prediction or input." );
+	cl_interpolateEntities = Cvar_Get( "cl_interpolateEntities", "1", CVAR_ARCHIVE_ND );
+	Cvar_SetDescription( cl_interpolateEntities, "Resample uniquely identifiable world models at sub-millisecond render time." );
 
 	t1 = Sys_Milliseconds();
 
@@ -951,7 +967,13 @@ CL_CGameRendering
 =====================
 */
 void CL_CGameRendering( stereoFrame_t stereo ) {
+	CL_BeginInterpolation();
 	VM_Call( cgvm, 3, CG_DRAW_ACTIVE_FRAME, cl.serverTime, stereo, clc.demoplaying );
+	if ( renderMotion.collecting ) {
+		CL_FlushEntities();
+		CL_ResetInterpolation();
+		renderMotion.collecting = qfalse;
+	}
 #ifdef DEBUG
 	VM_Debug( 0 );
 #endif

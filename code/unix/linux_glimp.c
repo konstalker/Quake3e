@@ -640,65 +640,21 @@ static qboolean directMap( const byte chr )
 }
 
 
-/*
-================
-Sys_XTimeToSysTime
-sub-frame timing of events returned by X
-X uses the Time typedef - unsigned long
-disable with in_subframe 0
-
- sys_timeBase*1000 is the number of ms since the Epoch of our origin
- xtime is in ms and uses the Epoch as origin
-   Time data type is an unsigned long: 0xffffffff ms - ~49 days period
- I didn't find much info in the XWindow documentation about the wrapping
-   we clamp sys_timeBase*1000 to unsigned long, that gives us the current origin for xtime
-   the computation will still work if xtime wraps (at ~49 days period since the Epoch) after we set sys_timeBase
-
-================
-*/
 static int Sys_XTimeToSysTime( Time xtime )
 {
-	extern unsigned long sys_timeBase;
-	int ret, t, test;
+	uint32_t now = (uint32_t)Sys_Milliseconds();
+	uint32_t eventTime;
 
-	if ( !in_subframe->integer )
-	{
-		// if you don't want to do any event times corrections
-		return Sys_Milliseconds();
-	}
+	if ( !in_subframe->integer || xtime == CurrentTime )
+		return (int)now;
 
-	// test the wrap issue
-#if 0
-	// reference values for test: sys_timeBase 0x3dc7b5e9 xtime 0x541ea451 (read these from a test run)
-	// xtime will wrap in 0xabe15bae ms >~ 0x2c0056 s (33 days from Nov 5 2002 -> 8 Dec)
-	//   NOTE: date -d '1970-01-01 UTC 1039384002 seconds' +%c
-	// use sys_timeBase 0x3dc7b5e9+0x2c0056 = 0x3df3b63f
-	// after around 5s, xtime would have wrapped around
-	// we get 7132, the formula handles the wrap safely
-	unsigned long xtime_aux,base_aux;
-	int test;
-//	Com_Printf("sys_timeBase: %p\n", sys_timeBase);
-//	Com_Printf("xtime: %p\n", xtime);
-	xtime_aux = 500; // 500 ms after wrap
-	base_aux = 0x3df3b63f; // the base a few seconds before wrap
-	test = xtime_aux - (unsigned long)(base_aux*1000);
-	Com_Printf("xtime wrap test: %d\n", test);
-#endif
+	// Local X servers normally use CLOCK_MONOTONIC, truncated to 32 bits
+	// even on LP64. Reject old events and servers with a different epoch.
+	eventTime = (uint32_t)xtime - (uint32_t)sys_timeBaseMs;
+	if ( eventTime > now || now - eventTime > 30 )
+		return (int)now;
 
-	// some X servers (like suse 8.1's) report weird event times
-	// if the game is loading, resolving DNS, etc. we are also getting old events
-	// so we only deal with subframe corrections that look 'normal'
-	ret = xtime - (unsigned long)(sys_timeBase * 1000);
-	t = Sys_Milliseconds();
-	test = t - ret;
-
-	//printf("delta: %d\n", test);
-	if (test < 0 || test > 30) // in normal conditions I've never seen this go above
-	{
-		return t;
-	}
-
-	return ret;
+	return (int)eventTime;
 }
 
 
@@ -708,6 +664,7 @@ void HandleEvents( void )
 	int btn_code;
 	int key;
 	qboolean dowarp = qfalse;
+	qboolean displayChanged = qfalse;
 	char *p;
 	int dx, dy;
 	int t = 0; // default to 0 in case we don't set
@@ -801,7 +758,7 @@ void HandleEvents( void )
 		case MotionNotify:
 			if ( IN_MouseActive() )
 			{
-				t = Sys_XTimeToSysTime( event.xkey.time );
+				t = Sys_XTimeToSysTime( event.xmotion.time );
 #ifdef HAVE_XF86DGA
 				if ( in_dgamouse->integer )
 				{
@@ -849,7 +806,7 @@ void HandleEvents( void )
 				btn_press = qtrue;
 			else
 				btn_press = qfalse;
-			t = Sys_XTimeToSysTime( event.xkey.time );
+			t = Sys_XTimeToSysTime( event.xbutton.time );
 			// NOTE TTimo there seems to be a weird mapping for K_MOUSE1 K_MOUSE2 K_MOUSE3 ..
 			btn_code = -1;
 			switch ( event.xbutton.button )
@@ -915,6 +872,7 @@ void HandleEvents( void )
 
 		case FocusIn:
 		case FocusOut:
+			Com_InvalidateDisplayRefresh();
 			if ( event.type == FocusIn ) {
 				gw_active = qtrue;
 				Com_DPrintf( "FocusIn\n" );
@@ -928,8 +886,17 @@ void HandleEvents( void )
 		case Expose:
 			window_exposed = qtrue;
 			break;
+
+		default:
+			if ( RandR_IsDisplayEvent( event.type ) )
+				displayChanged = qtrue;
+			break;
 		}
 	}
+
+	// A single mode switch can send notifications for several outputs.
+	if ( displayChanged )
+		RandR_RefreshMonitors( window_width, window_height );
 
 	if ( dowarp )
 	{
@@ -1886,6 +1853,8 @@ void GLimp_Init( glconfig_t *config )
 		return;
 	}
 
+	Com_InvalidateDisplayRefresh();
+
 	// These values force the UI to disable driver selection
 	config->driverType = GLDRV_ICD;
 	config->hardwareType = GLHW_GENERIC;
@@ -1928,10 +1897,27 @@ void GLimp_EndFrame( void )
 
 		if ( qglXSwapIntervalEXT ) {
 			qglXSwapIntervalEXT( dpy, win, r_swapInterval->integer );
+#ifdef GLX_SWAP_INTERVAL_EXT
+			// The EXT setter has no status and libGL can export it even when
+			// the server lacks the extension. Only report a valid readback.
+			{
+				const char *(*queryExtensions)( Display *, int ) = GL_GetProcAddress( "glXQueryExtensionsString" );
+				void (*queryDrawable)( Display *, GLXDrawable, int, unsigned int * ) = GL_GetProcAddress( "glXQueryDrawable" );
+				const char *extensions = queryExtensions ? queryExtensions( dpy, scrnum ) : NULL;
+				if ( queryDrawable && extensions && strstr( extensions, "GLX_EXT_swap_control" ) ) {
+					unsigned int interval = ~0u;
+					queryDrawable( dpy, win, GLX_SWAP_INTERVAL_EXT, &interval );
+					if ( interval != ~0u )
+						Com_SetSwapIntervalActive( interval != 0 );
+				}
+			}
+#endif
 		} else if ( qglXSwapIntervalMESA ) {
-			qglXSwapIntervalMESA( r_swapInterval->integer );
+			if ( qglXSwapIntervalMESA( r_swapInterval->integer ) == 0 )
+				Com_SetSwapIntervalActive( r_swapInterval->integer != 0 );
 		} else if ( qglXSwapIntervalSGI ) {
-			qglXSwapIntervalSGI( r_swapInterval->integer );
+			if ( qglXSwapIntervalSGI( r_swapInterval->integer ) == 0 )
+				Com_SetSwapIntervalActive( r_swapInterval->integer != 0 );
 		}
 	}
 
@@ -2014,6 +2000,8 @@ void VKimp_Init( glconfig_t *config )
 	{
 		return;
 	}
+
+	Com_InvalidateDisplayRefresh();
 
 	// These values force the UI to disable driver selection
 	config->driverType = GLDRV_ICD;

@@ -22,6 +22,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #ifndef __LINUX_LOCAL_H__
 #define __LINUX_LOCAL_H__
 
+// CLOCK_MONOTONIC origin for engine and X11 event times, in milliseconds.
+extern int64_t sys_timeBaseMs;
+
 // Input subsystem
 
 void IN_Init (void);

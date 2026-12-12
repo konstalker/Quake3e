@@ -361,6 +361,7 @@ typedef struct {
 	VkQueue queue;
 
 	VkSwapchainKHR swapchain;
+	const char *present_mode_name;
 	uint32_t swapchain_image_count;
 	VkImage swapchain_images[MAX_SWAPCHAIN_IMAGES];
 	qboolean swapchain_images_inited[MAX_SWAPCHAIN_IMAGES];

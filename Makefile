@@ -479,6 +479,15 @@ ifdef MINGW
 
   ifeq ($(USE_CURL),1)
     BASE_CFLAGS += -I$(MOUNT_DIR)/libcurl/windows/include
+    # Bundled libcurl imports _sys_nerr and _sys_errlist as MSVCRT data.
+    # Use the same CRT for compilation and linking on UCRT-default MinGW.
+    ifeq ($(USE_CURL_DLOPEN),0)
+      MINGW_MSVCRT := $(shell $(CC) -mcrtdll=msvcrt-os -print-file-name=libmsvcrt-os.a 2>/dev/null)
+      ifneq ($(filter-out libmsvcrt-os.a,$(MINGW_MSVCRT)),)
+        BASE_CFLAGS += -mcrtdll=msvcrt-os
+        LDFLAGS += -mcrtdll=msvcrt-os
+      endif
+    endif
     ifeq ($(ARCH),x86)
       CLIENT_LDFLAGS += -L$(MOUNT_DIR)/libcurl/windows/mingw/lib32
     else

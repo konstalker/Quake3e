@@ -594,6 +594,10 @@ static void InitOpenGL( void )
 	}
 
 #ifdef USE_VULKAN
+	else if ( vk.active ) {
+		// REF_KEEP_CONTEXT reuses the existing swapchain.
+		ri.Cvar_Set( "r_presentMode", vk.present_mode_name );
+	}
 	if ( !vk.active ) {
 		// might happen after REF_KEEP_WINDOW
 		vk_initialize();
@@ -1699,6 +1703,7 @@ static void R_Register( void )
 	ri.Cvar_SetDescription( r_novis, "Disables usage of PVS." );
 	r_showcluster = ri.Cvar_Get ("r_showcluster", "0", CVAR_CHEAT);
 	ri.Cvar_SetDescription( r_showcluster, "Shows current cluster index." );
+	backEnd.gpuStats.enabled = ri.Cvar_Get( "com_frameStats", "0", 0 );
 	r_speeds = ri.Cvar_Get ("r_speeds", "0", CVAR_CHEAT);
 	ri.Cvar_SetDescription( r_speeds, "Prints out various debugging stats from PVS:\n 0: Disabled\n 1: Backend BSP\n 2: Frontend grid culling\n 3: Current view cluster index\n 4: Dynamic lighting\n 5: zFar clipping\n 6: Flares" );
 	r_debugSurface = ri.Cvar_Get ("r_debugSurface", "0", CVAR_CHEAT);
@@ -1962,6 +1967,7 @@ static void RE_Shutdown( refShutdownCode_t code ) {
 	//}
 
 #ifdef USE_VULKAN
+	ri.Cvar_Set( "r_presentMode", "" );
 	vk_release_resources();
 #endif
 

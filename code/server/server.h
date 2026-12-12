@@ -72,7 +72,8 @@ typedef struct {
 	int				restartedServerId;	// changes each map restart
 	int				checksumFeed;		// the feed key that we use to compute the pure checksum strings
 	int				snapshotCounter;	// incremented for each snapshot built
-	int				timeResidual;		// <= 1000 / sv_frame->value
+	int				timeResidual;
+	int				tickRate, tickRemainder; // distribute fractional ms over sv_fps ticks
 	char			*configstrings[MAX_CONFIGSTRINGS];
 	svEntity_t		svEntities[MAX_GENTITIES];
 

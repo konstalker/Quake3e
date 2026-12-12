@@ -49,6 +49,7 @@ typedef struct {
 
 	int				serverTime;		// server time the message is valid for (in msec)
 
+	int				receivedTime;	// local arrival, before deferred dispatch
 	int				messageNum;		// copied from netchan->incoming_sequence
 	int				deltaNum;		// messageNum the delta is from
 	int				ping;			// time from when cmdNum-1 was sent to time packet was received
@@ -82,6 +83,62 @@ typedef struct {
 	int		p_realtime;			// Sys_Milliseconds() when packet was sent (wall clock, for ping)
 } outPacket_t;
 
+// Engine-private history: keep a full second even at cl_cmdMsec 1. The
+// cgame's CMD_BACKUP and the packet format are independent of this ring.
+#define CL_CMD_BACKUP		1024
+#define CL_CMD_MASK			(CL_CMD_BACKUP - 1)
+
+typedef struct {
+	qboolean	running;
+	unsigned	time, lastNow;	// local cmd boundary and last clock observation
+	int			step;
+	qboolean	haveSnapshot;
+	int			snapNum, snapFlags;
+	unsigned	snapTime;
+	unsigned	serverDelta;	// snapshot clock offset, not a cmd increment
+	qboolean	haveStamp;
+	unsigned	lastStamp;
+	int			pendingDropped;	// reported with the next nonempty batch
+	int			packetAcc;
+	unsigned	lastPacketTime;
+} clCmdTiming_t;
+
+#define CL_MOUSE_QUEUE_SIZE	256	// one sample per ms plus headroom for catch-up
+
+typedef struct {
+	unsigned	time;
+	int64_t		dx, dy;
+} clMouseSample_t;
+
+typedef struct {
+	clMouseSample_t samples[CL_MOUSE_QUEUE_SIZE];
+	unsigned	first, count;
+	unsigned	lastTime;
+	float		carryX, carryY;	// pending second half of a filtered sample
+} clMouse_t;
+
+#define KBUTTON_MAX_INTERVALS	8
+
+typedef struct {
+	int			down[2];		// key numbers holding this button
+	qboolean	active, wasPressed;
+	qboolean	consumed;
+	unsigned	downtime;		// first unconsumed msec of the current press
+	int			msec;			// bounded fallback for untimed/overflow taps
+	int			intervalCount;
+	struct {
+		unsigned start, end;
+	} intervals[KBUTTON_MAX_INTERVALS];
+} kbutton_t;
+
+typedef struct {
+	kbutton_t	left, right, forward, back;
+	kbutton_t	lookup, lookdown, moveleft, moveright;
+	kbutton_t	up, down, strafe, speed;
+	kbutton_t	buttons[16];
+	qboolean	mlooking;
+} clKeys_t;
+
 // the parseEntities array must be large enough to hold PACKET_BACKUP frames of
 // entities, so that when a delta compressed message arives from the server
 // it can be un-deltad from the original 
@@ -110,19 +167,14 @@ typedef struct {
 
 	int			parseEntitiesNum;	// index (not anded off) into cl_parse_entities[]
 
-	int			mouseDx[2], mouseDy[2];	// added to by mouse events
-	int			mouseIndex;
+	clCmdTiming_t cmdTiming;
 	int			joystickAxis[MAX_JOYSTICK_AXIS];	// set by joystick events
 
 	// cgame communicates a few values to the client system
 	int			cgameUserCmdValue;	// current weapon to add to usercmd_t
 	float		cgameSensitivity;
 
-	// cmds[cmdNumber] is the predicted command, [cmdNumber-1] is the last
-	// properly generated command
-	usercmd_t	cmds[CMD_BACKUP];	// each message will send several old cmds
-	int			cmdNumber;			// incremented each frame, because multiple
-									// frames may need to be packed into a single packet
+	int			cmdNumber;			// last generated usercmd, not the next slot
 
 	outPacket_t	outPackets[PACKET_BACKUP];	// information about each packet we have sent out
 
@@ -136,6 +188,9 @@ typedef struct {
 	int			serverId;			// included in each client message so the server
 												// can tell if it is for a prior map_restart
 	// big stuff at end of structure so most offsets are 15 bits or less
+	clKeys_t	keys;
+	clMouse_t	mouse;
+	usercmd_t	cmds[CL_CMD_BACKUP];
 	clSnapshot_t	snapshots[PACKET_BACKUP];
 
 	entityState_t	entityBaselines[MAX_GENTITIES];	// for delta compression when not in previous frame

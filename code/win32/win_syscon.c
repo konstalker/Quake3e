@@ -147,20 +147,7 @@ static int GetTimerMsec( void )
 	}
 #ifndef DEDICATED
 	if ( com_cl_running && com_cl_running->integer ) {
-		// mirror the priority in Com_Frame: unfocused cap wins over
-		// com_fpsSync/com_maxfps, but only while actually unfocused
-		if ( !gw_active && Cvar_VariableIntegerValue( "com_maxfpsUnfocused" ) ) {
-			fps = Cvar_VariableIntegerValue( "com_maxfpsUnfocused" );
-		} else {
-			// mirror Com_Frame: fpsSync only paces the frame when no
-			// driver present-mode pacing (r_swapInterval >= 1) is active
-			if ( com_fpsSync && com_fpsSync->integer && Cvar_VariableIntegerValue( "r_swapInterval" ) < 1 ) {
-				fps = ( Sys_DisplayRefreshRateMilliHz() + 500 ) / 1000;
-			}
-			if ( !fps && com_maxfps->integer ) {
-				fps = com_maxfps->integer;
-			}
-		}
+		fps = ( Com_FrameRateMilliHz() + 500 ) / 1000;
 		if ( gw_minimized || CL_VideoRecording() ) {
 			return 0;
 		}

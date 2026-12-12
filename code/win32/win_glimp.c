@@ -958,6 +958,7 @@ void UpdateMonitorInfo( const RECT *target )
 				glw_state.desktopY = y;
 				glw_state.hMonitor = hMon;
 				memcpy( glw_state.displayName, mInfo.szDevice, sizeof( glw_state.displayName ) );
+				Com_InvalidateDisplayRefresh();
 
 				glw_state.desktopBitsPixel = devMode.dmBitsPerPel;
 
@@ -1293,11 +1294,9 @@ void GLimp_EndFrame( void )
 	if ( r_swapInterval->modified ) {
 		r_swapInterval->modified = qfalse;
 
-		//if ( !glConfig.stereoEnabled ) {	// why?
-			if ( qwglSwapIntervalEXT ) {
-				qwglSwapIntervalEXT( r_swapInterval->integer );
-			}
-		//}
+		if ( qwglSwapIntervalEXT && qwglSwapIntervalEXT( r_swapInterval->integer ) ) {
+			Com_SetSwapIntervalActive( r_swapInterval->integer != 0 );
+		}
 	}
 
 	// don't flip if drawing to front buffer
@@ -1331,6 +1330,7 @@ static qboolean GLW_StartOpenGL( void )
 
 	return qtrue;
 }
+#endif // USE_OPENGL_API
 
 
 /*
@@ -1344,26 +1344,22 @@ static qboolean GLW_StartOpenGL( void )
 int Sys_DisplayRefreshRateMilliHz( void )
 {
 	DEVMODE dm;
-	char deviceName[32];
+	MONITORINFOEX mInfo;
+	LPCTSTR deviceName = glw_state.displayName;
 
-	deviceName[0] = '\0';
 	if ( g_wv.hWnd ) {
 		HMONITOR hMon = MonitorFromWindow( g_wv.hWnd, MONITOR_DEFAULTTONEAREST );
-		MONITORINFOEX mInfo;
 
 		memset( &mInfo, 0, sizeof( mInfo ) );
 		mInfo.cbSize = sizeof( mInfo );
 		if ( hMon && GetMonitorInfo( hMon, (LPMONITORINFO)&mInfo ) ) {
-			Q_strncpyz( deviceName, mInfo.szDevice, sizeof( deviceName ) );
+			deviceName = mInfo.szDevice;
 		}
-	}
-	if ( !deviceName[0] && glw_state.displayName[0] ) {
-		Q_strncpyz( deviceName, glw_state.displayName, sizeof( deviceName ) );
 	}
 
 	memset( &dm, 0, sizeof( dm ) );
 	dm.dmSize = sizeof( dm );
-	if ( EnumDisplaySettings( deviceName[0] ? deviceName : NULL, ENUM_CURRENT_SETTINGS, &dm ) ) {
+	if ( EnumDisplaySettings( deviceName[0] ? deviceName : NULL, ENUM_CURRENT_SETTINGS, &dm ) && dm.dmDisplayFrequency > 1 ) {
 		return (int)dm.dmDisplayFrequency * 1000;
 	}
 	return 0;
@@ -1381,6 +1377,7 @@ int Sys_DisplayRefreshRate( void )
 }
 
 
+#ifdef USE_OPENGL_API
 /*
 ** GLimp_Init
 **
@@ -1411,6 +1408,7 @@ void GLimp_Init( glconfig_t *config )
 	if ( !GLW_StartOpenGL() )
 		return;
 
+	Com_InvalidateDisplayRefresh();
 	//glConfig.driverType = GLDRV_ICD;
 	config->hardwareType = GLHW_GENERIC;
 
@@ -1563,6 +1561,7 @@ void VKimp_Init( glconfig_t *config )
 	if ( !GLW_StartVulkan() )
 		return;
 
+	Com_InvalidateDisplayRefresh();
 	config->driverType = GLDRV_ICD;
 	config->hardwareType = GLHW_GENERIC;
 

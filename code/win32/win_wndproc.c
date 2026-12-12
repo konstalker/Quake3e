@@ -35,6 +35,18 @@ cvar_t		*in_forceCharset;
 
 static HHOOK WinHook;
 
+// MSG.time and buffered DirectInput timestamps use the 32-bit system
+// tick clock. Transfer only the event's age to the QPC-based engine clock.
+int IN_EventTime( DWORD timestamp )
+{
+	DWORD age = GetTickCount() - timestamp;
+	DWORD now = (DWORD)Sys_Milliseconds();
+
+	if ( !timestamp || (LONG)age < 0 || age > now )
+		return (int)now;
+	return (int)( now - age );
+}
+
 /*
 ==================
 WinKeyHook
@@ -50,12 +62,12 @@ static LRESULT CALLBACK WinKeyHook( int code, WPARAM wParam, LPARAM lParam )
 		if ( ( key->vkCode == VK_LWIN || key->vkCode == VK_RWIN ) && !(Key_GetCatcher() & KEYCATCH_CONSOLE) ) {
 			const char* bind = Key_GetBinding( K_SUPER );
 			if ( bind && *bind != '\0' ) {
-				Sys_QueEvent( 0, SE_KEY, K_SUPER, qtrue, 0, NULL );
+				Sys_QueEvent( IN_EventTime( key->time ), SE_KEY, K_SUPER, qtrue, 0, NULL );
 				return 1;
 			}
 		}
 		if ( key->vkCode == VK_SNAPSHOT ) {
-			Sys_QueEvent( 0, SE_KEY, K_PRINT, qtrue, 0, NULL );
+			Sys_QueEvent( IN_EventTime( key->time ), SE_KEY, K_PRINT, qtrue, 0, NULL );
 			return 1;
 		}
 	case WM_KEYUP:
@@ -63,12 +75,12 @@ static LRESULT CALLBACK WinKeyHook( int code, WPARAM wParam, LPARAM lParam )
 		if ( ( key->vkCode == VK_LWIN || key->vkCode == VK_RWIN ) && !(Key_GetCatcher() & KEYCATCH_CONSOLE) ) {
 			const char* bind = Key_GetBinding( K_SUPER );
 			if ( bind && *bind != '\0' ) {
-				Sys_QueEvent( 0, SE_KEY, K_SUPER, qfalse, 0, NULL );
+				Sys_QueEvent( IN_EventTime( key->time ), SE_KEY, K_SUPER, qfalse, 0, NULL );
 				return 1;
 			}
 		}
 		if ( key->vkCode == VK_SNAPSHOT ) {
-			Sys_QueEvent( 0, SE_KEY, K_PRINT, qfalse, 0, NULL );
+			Sys_QueEvent( IN_EventTime( key->time ), SE_KEY, K_PRINT, qfalse, 0, NULL );
 			return 1;
 		}
 	}
@@ -626,20 +638,10 @@ LRESULT WINAPI MainWndProc( HWND hWnd, UINT uMsg, WPARAM  wParam, LPARAM lParam 
 		Cvar_SetDescription( in_forceCharset, "Try to translate non-ASCII chars in keyboard input or force EN/US keyboard layout." );
 
 		break;
-#if 0
+
 	case WM_DISPLAYCHANGE:
-		Com_DPrintf( "WM_DISPLAYCHANGE\n" );
-		// we need to force a vid_restart if the user has changed
-		// their desktop resolution while the game is running,
-		// but don't do anything if the message is a result of
-		// our own calling of ChangeDisplaySettings
-		if ( com_insideVidInit ) {
-			break;		// we did this on purpose
-		}
-		// something else forced a mode change, so restart all our gl stuff
-		Cbuf_AddText( "vid_restart\n" );
+		Com_InvalidateDisplayRefresh();
 		break;
-#endif
 	case WM_DESTROY:
 		Win_RemoveHotkey();
 		if ( hWinEventHook ) {
@@ -764,6 +766,7 @@ LRESULT WINAPI MainWndProc( HWND hWnd, UINT uMsg, WPARAM  wParam, LPARAM lParam 
 			uTimerT = SetTimer( g_wv.hWnd, TIMER_T, 20, NULL );
 		}
 
+		Com_InvalidateDisplayRefresh();
 		SNDDMA_Activate();
 		break;
 
@@ -777,8 +780,10 @@ LRESULT WINAPI MainWndProc( HWND hWnd, UINT uMsg, WPARAM  wParam, LPARAM lParam 
 		break;
 
 	case WM_MOVE:
-		if ( !gw_active || gw_minimized || !focused )
+		if ( !gw_active || gw_minimized || !focused ) {
+			Com_InvalidateDisplayRefresh();
 			break;
+		}
 
 		GetWindowRect( hWnd, &g_wv.winRect );
 		g_wv.winRectValid = qtrue;
@@ -993,9 +998,7 @@ void HandleEvents( void ) {
 			Com_Quit_f();
 		}
 
-		// save the msg time, because wndprocs don't have access to the timestamp
-		//g_wv.sysMsgTime = msg.time;
-		g_wv.sysMsgTime = Sys_Milliseconds();
+		g_wv.sysMsgTime = IN_EventTime( msg.time );
 
 		TranslateMessage( &msg );
 		DispatchMessage( &msg );

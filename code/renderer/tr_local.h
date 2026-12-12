@@ -44,6 +44,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../qcommon/qcommon.h"
 #include "../renderercommon/tr_public.h"
 #include "tr_common.h"
+#include "../renderercommon/tr_gpu_stats.h"
 #include "iqm.h"
 #include "qgl.h"
 
@@ -1076,6 +1077,7 @@ typedef struct {
 	qboolean drawConsole;
 	qboolean doneShadows;
 
+	gpuStats_t gpuStats;
 } backEndState_t;
 
 /*

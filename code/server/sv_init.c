@@ -786,6 +786,9 @@ void SV_Init( void )
 	Cvar_SetDescription( sv_rconPassword, "Password for remote server commands." );
 	sv_privatePassword = Cvar_Get ("sv_privatePassword", "", CVAR_TEMP );
 	Cvar_SetDescription( sv_privatePassword, "Set password for private clients to login with." );
+	// Publish the same movement step to game and client prediction, independent of sv_fps.
+	Cvar_Get( "pmove_fixed", "1", CVAR_SYSTEMINFO );
+	Cvar_Get( "pmove_msec", "8", CVAR_SYSTEMINFO );
 	sv_fps = Cvar_Get ("sv_fps", "20", CVAR_TEMP );
 	Cvar_CheckRange( sv_fps, "10", "125", CV_INTEGER );
 	Cvar_SetDescription( sv_fps, "Set the max frames per second the server sends the client." );

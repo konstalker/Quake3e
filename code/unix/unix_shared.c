@@ -28,7 +28,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include <dirent.h>
 #include <unistd.h>
 #include <sys/mman.h>
-#include <sys/time.h>
+#include <time.h>
 #include <pwd.h>
 #include <dlfcn.h>
 #include <libgen.h>
@@ -37,6 +37,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "../qcommon/q_shared.h"
 #include "../qcommon/qcommon.h"
+#include "linux_local.h"
 
 //=============================================================================
 
@@ -45,32 +46,41 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 Sys_Milliseconds
 ================
 */
-/* base time in seconds, that's our origin
-   timeval:tv_sec is an int: 
-   assuming this wraps every 0x7fffffff - ~68 years since the Epoch (1970) - we're safe till 2038
-   using unsigned long data type to work right with Sys_XTimeToSysTime */
-unsigned long sys_timeBase = 0;
-/* current time in ms, using sys_timeBase as origin
-   NOTE: sys_timeBase*1000 + curtime -> ms since the Epoch
-     0x7fffffff ms - ~24 days
-   although timeval:tv_usec is an int, I'm not sure whether it is actually used as an unsigned int
-     (which would affect the wrap period) */
+int64_t sys_timeBaseMs = -1;
+
+int Sys_MillisecondsFraction( int *fractionUs )
+{
+	int64_t us = Sys_Microseconds();
+	int64_t now = us / 1000;
+
+	if ( fractionUs )
+		*fractionUs = us % 1000;
+
+	// Com_Init establishes the origin before starting worker threads. Keep
+	// the fractional first second, but use the same monotonic clock as pacing.
+	if ( sys_timeBaseMs < 0 ) {
+		sys_timeBaseMs = now - now % 1000;
+	}
+	return (int)( now - sys_timeBaseMs );
+}
+
 int Sys_Milliseconds( void )
 {
-	struct timeval tp;
-	int curtime;
+	return Sys_MillisecondsFraction( NULL );
+}
 
-	gettimeofday( &tp, NULL );
-	
-	if ( !sys_timeBase )
-	{
-		sys_timeBase = tp.tv_sec;
-		return tp.tv_usec/1000;
-	}
 
-	curtime = (tp.tv_sec - sys_timeBase) * 1000 + tp.tv_usec / 1000;
-	
-	return curtime;
+void Sys_SleepUs( int usec )
+{
+	struct timespec req;
+
+	if ( usec <= 0 )
+		return;
+
+	req.tv_sec = usec / 1000000;
+	req.tv_nsec = ( usec % 1000000 ) * 1000;
+	while ( nanosleep( &req, &req ) == -1 && errno == EINTR )
+		;
 }
 
 
@@ -85,6 +95,8 @@ struct sysMutex_s {
 
 struct sysThread_s {
 	pthread_t	thread;
+	sysThreadFunc_t	func;
+	void		*data;
 };
 
 sysMutex_t *Sys_CreateMutex( void ) {
@@ -117,6 +129,13 @@ void Sys_UnlockMutex( sysMutex_t *m ) {
 	pthread_mutex_unlock( &m->mutex );
 }
 
+static void *Sys_ThreadMain( void *arg ) {
+	sysThread_t *t = arg;
+
+	t->func( t->data );
+	return NULL;
+}
+
 sysThread_t *Sys_CreateThread( const char *name, sysThreadFunc_t func, void *data ) {
 	sysThread_t	*t;
 
@@ -125,7 +144,9 @@ sysThread_t *Sys_CreateThread( const char *name, sysThreadFunc_t func, void *dat
 	if ( !t ) {
 		return NULL;
 	}
-	if ( pthread_create( &t->thread, NULL, (void *(*)(void *))func, data ) != 0 ) {
+	t->func = func;
+	t->data = data;
+	if ( pthread_create( &t->thread, NULL, Sys_ThreadMain, t ) != 0 ) {
 		free( t );
 		return NULL;
 	}

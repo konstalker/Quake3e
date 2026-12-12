@@ -22,8 +22,8 @@ typedef struct
 } monitor_t;
 
 monitor_t monitors[ MAX_MONITORS ];
-monitor_t *current_monitor;
 monitor_t desktop_monitor;
+static int randrEventBase;
 
 unsigned short old_gamma[3][4096]; // backup
 int old_gamma_size;
@@ -36,6 +36,8 @@ static void *r_lib = NULL;
 
 Bool (*_XRRQueryExtension)( Display *dpy, int *event_base_return, int *error_base_return );
 Status (*_XRRQueryVersion)( Display *dpy, int *major_version_return, int *minor_version_return );
+static void (*_XRRSelectInput)( Display *dpy, Window window, int mask );
+static XRRScreenResources* (*_XRRGetScreenResourcesCurrent)( Display *dpy, Window window );
 XRRScreenResources* (*_XRRGetScreenResources)( Display *dpy, Window window );
 void (*_XRRFreeScreenResources)( XRRScreenResources *resources );
 XRROutputInfo *(*_XRRGetOutputInfo)( Display *dpy, XRRScreenResources *resources, RROutput output );
@@ -55,6 +57,7 @@ static sym_t r_list[] =
 {
 	{ (void**)&_XRRQueryExtension, "XRRQueryExtension" },
 	{ (void**)&_XRRQueryVersion, "XRRQueryVersion" },
+	{ (void**)&_XRRSelectInput, "XRRSelectInput" },
 	{ (void**)&_XRRGetScreenResources, "XRRGetScreenResources" },
 	{ (void**)&_XRRFreeScreenResources, "XRRFreeScreenResources" },
 	{ (void**)&_XRRGetOutputInfo, "XRRGetOutputInfo" },
@@ -68,6 +71,21 @@ static sym_t r_list[] =
 	{ (void**)&_XRRSetCrtcGamma, "XRRSetCrtcGamma" },
 	{ (void**)&_XRRFreeGamma, "XRRFreeGamma" },
 };
+
+
+static XRRScreenResources *GetScreenResources( void )
+{
+	Window root = DefaultRootWindow( dpy );
+
+	// RandR 1.3 can read the server's current configuration without
+	// forcing a potentially expensive hardware probe.
+	if ( _XRRGetScreenResourcesCurrent ) {
+		XRRScreenResources *sr = _XRRGetScreenResourcesCurrent( dpy, root );
+		if ( sr )
+			return sr;
+	}
+	return _XRRGetScreenResources( dpy, root );
+}
 
 
 static qboolean monitor_in_list( int x, int y, int w, int h, RROutput outputn, RRCrtc crtcn )
@@ -157,11 +175,11 @@ int RandR_GetRefreshRateMilliHz( void )
 	if ( !glw_state.randr_ext || !dpy )
 		return 0;
 
-	crtc = current_monitor ? current_monitor->crtcn : desktop_monitor.crtcn;
-	if ( crtc == None )
+	crtc = desktop_monitor.crtcn;
+	if ( !glw_state.monitorCount || crtc == None )
 		return 0;
 
-	sr = _XRRGetScreenResources( dpy, DefaultRootWindow( dpy ) );
+	sr = GetScreenResources();
 	if ( !sr )
 		return 0;
 
@@ -209,10 +227,14 @@ qboolean RandR_SetMode( int *width, int *height, int *rate )
 		return glw_state.randr_active;
 	}
 	
-	sr = _XRRGetScreenResources( dpy, DefaultRootWindow( dpy ) );
+	sr = GetScreenResources();
+	if ( !sr )
+		return qfalse;
 
 	output_info = _XRRGetOutputInfo( dpy, sr, m->outputn );
 	crtc_info = _XRRGetCrtcInfo( dpy, sr, m->crtcn );
+	if ( !output_info || !crtc_info )
+		goto done;
 
 	best_rate = 999999999;
 	best_dist = 999999999;
@@ -268,8 +290,11 @@ qboolean RandR_SetMode( int *width, int *height, int *rate )
 		*rate = rr;
 	}
 
-	_XRRFreeCrtcInfo( crtc_info );
-	_XRRFreeOutputInfo( output_info );
+done:
+	if ( crtc_info )
+		_XRRFreeCrtcInfo( crtc_info );
+	if ( output_info )
+		_XRRFreeOutputInfo( output_info );
 	_XRRFreeScreenResources( sr );
 
 	return glw_state.randr_active;
@@ -280,9 +305,8 @@ void RandR_RestoreMode( void )
 {
 	monitor_t *m = &desktop_monitor;
 	XRRScreenResources *sr;
-	XRROutputInfo *output_info;
 	XRRCrtcInfo *crtc_info;
-	
+
 	if ( !glw_state.randr_ext || !glw_state.randr_active || !dpy )
 		return;
 
@@ -293,21 +317,18 @@ void RandR_RestoreMode( void )
 
 	Com_Printf( "...restoring desktop display mode\n" );
 
-	sr = _XRRGetScreenResources( dpy, DefaultRootWindow( dpy ) );
+	sr = GetScreenResources();
+	if ( !sr )
+		return;
 
-	output_info = _XRRGetOutputInfo( dpy, sr, m->outputn );
 	crtc_info = _XRRGetCrtcInfo( dpy, sr, m->crtcn );
-
-	_XRRSetCrtcConfig( dpy, sr, m->crtcn, CurrentTime, crtc_info->x, crtc_info->y,
-		m->oldMode, crtc_info->rotation, crtc_info->outputs, crtc_info->noutput );
-
-	_XRRFreeCrtcInfo( crtc_info );
-	_XRRFreeOutputInfo( output_info );
+	if ( crtc_info ) {
+		_XRRSetCrtcConfig( dpy, sr, m->crtcn, CurrentTime, crtc_info->x, crtc_info->y,
+			m->oldMode, crtc_info->rotation, crtc_info->outputs, crtc_info->noutput );
+		_XRRFreeCrtcInfo( crtc_info );
+		m->curMode = m->oldMode;
+	}
 	_XRRFreeScreenResources( sr );
-
-	m->curMode = m->oldMode;
-
-	current_monitor = NULL;
 }
 
 
@@ -318,13 +339,11 @@ static void BuildMonitorList( void )
 	XRROutputInfo *info;
 	int outn;
 
-	glw_state.monitorCount = 0;
-
-	sr = _XRRGetScreenResources( dpy, DefaultRootWindow( dpy ) );
-
+	sr = GetScreenResources();
 	if ( !sr )
 		return;
 
+	glw_state.monitorCount = 0;
 	for ( outn = 0; outn < sr->noutput; outn++ )
 	{
 		info = _XRRGetOutputInfo( dpy, sr, sr->outputs[ outn ] );
@@ -359,7 +378,7 @@ static monitor_t *FindNearestMonitor( int x, int y, int w, int h )
 	monitor_t *m, *found, *list[ MAX_MONITORS ];
 	unsigned long dx, dy, dist, nearest;
 	int cx, cy;
-	int i, cnt, minx, maxx, slen;
+	int i, cnt, minx, maxx;
 
 	cx = x + w/2;
 
@@ -392,9 +411,7 @@ static monitor_t *FindNearestMonitor( int x, int y, int w, int h )
 			if ( m->x + m->w > maxx )
 				maxx = m->x + m->w;
 		}
-		slen = ( maxx - minx ) / cnt;
-
-		return list[ cx / slen ];
+		return list[ ( cx - minx ) * cnt / ( maxx - minx ) ];
 	}
 
 	// search by nearest distance to window center
@@ -422,11 +439,31 @@ static monitor_t *FindNearestMonitor( int x, int y, int w, int h )
 }
 
 
+qboolean RandR_IsDisplayEvent( int type )
+{
+	return glw_state.randr_ext && ( type == randrEventBase + RRScreenChangeNotify || type == randrEventBase + RRNotify );
+}
+
+
+void RandR_RefreshMonitors( int w, int h )
+{
+	Window child;
+	int x, y;
+
+	// A layout change can put a stationary window on a different CRTC.
+	// In fullscreen retain the original desktop mode for restoration.
+	if ( !glw_state.cdsFullscreen && win && XTranslateCoordinates( dpy, win, DefaultRootWindow( dpy ), 0, 0, &x, &y, &child ) ) {
+		BuildMonitorList();
+		RandR_UpdateMonitor( x, y, w, h );
+	}
+	Com_InvalidateDisplayRefresh();
+}
+
+
 void RandR_UpdateMonitor( int x, int y, int w, int h )
 {
 	monitor_t *cm;
-//	int i;
-	
+
 	if ( !glw_state.monitorCount || glw_state.cdsFullscreen )
 		return;
 
@@ -436,7 +473,10 @@ void RandR_UpdateMonitor( int x, int y, int w, int h )
 	if ( !cm )
 		return;
 
-	if ( cm != current_monitor )
+	// The monitor array can be repopulated in a different order.
+	if ( cm->crtcn != desktop_monitor.crtcn || cm->outputn != desktop_monitor.outputn ||
+		cm->x != desktop_monitor.x || cm->y != desktop_monitor.y ||
+		cm->w != desktop_monitor.w || cm->h != desktop_monitor.h )
 	{
 		qboolean gammaSet = glw_state.gammaSet;
 
@@ -446,8 +486,8 @@ void RandR_UpdateMonitor( int x, int y, int w, int h )
 		}
 
 		// save new monitor
-		current_monitor = cm;
 		memcpy( &desktop_monitor, cm, sizeof( desktop_monitor ) );
+		Com_InvalidateDisplayRefresh();
 
 		glw_state.desktop_x = cm->x;
 		glw_state.desktop_y = cm->y;
@@ -545,7 +585,7 @@ void RandR_SetGamma( unsigned char red[256], unsigned char green[256], unsigned 
 
 qboolean RandR_Init( int x, int y, int w, int h )
 {
-	int event_base, error_base;
+	int error_base;
 	int ver_major = 1, ver_minor = 2;
 	int i;
 
@@ -554,7 +594,7 @@ qboolean RandR_Init( int x, int y, int w, int h )
 	glw_state.randr_gamma = qfalse;
 
 	glw_state.monitorCount = 0;
-	current_monitor = NULL;
+	_XRRGetScreenResourcesCurrent = NULL;
 	memset( monitors, 0, sizeof( monitors ) );
 	memset( &desktop_monitor, 0, sizeof( desktop_monitor ) );
 
@@ -582,7 +622,8 @@ qboolean RandR_Init( int x, int y, int w, int h )
 		}
 	}
 
-	if ( !_XRRQueryExtension( dpy, &event_base, &error_base ) || !_XRRQueryVersion( dpy, &ver_major, &ver_minor ) )
+	if ( !_XRRQueryExtension( dpy, &randrEventBase, &error_base ) || !_XRRQueryVersion( dpy, &ver_major, &ver_minor ) ||
+		( ver_major == 1 && ver_minor < 2 ) )
 	{
 		Com_Printf( "...RandR extension is not available.\n" );
 		goto __fail;
@@ -590,6 +631,10 @@ qboolean RandR_Init( int x, int y, int w, int h )
 
 	Com_Printf( "...RandR extension version %i.%i detected.\n", ver_major, ver_minor );
 
+	if ( ver_major > 1 || ver_minor >= 3 )
+		_XRRGetScreenResourcesCurrent = Sys_LoadFunction( r_lib, "XRRGetScreenResourcesCurrent" );
+
+	_XRRSelectInput( dpy, DefaultRootWindow( dpy ), RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask );
 	glw_state.randr_ext = qtrue;
 
 	glw_state.randr_gamma = qtrue; // this will be reset by BackupMonitorGamma() if gamma is not available

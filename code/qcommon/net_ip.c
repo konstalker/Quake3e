@@ -651,7 +651,7 @@ static qboolean NET_GetPacket( netadr_t *net_from, msg_t *net_message, const fd_
 	socklen_t	fromlen;
 	int		err;
 
-	if(ip_socket != INVALID_SOCKET && FD_ISSET(ip_socket, fdr))
+	if ( ip_socket != INVALID_SOCKET && (!fdr || FD_ISSET(ip_socket, fdr)) )
 	{
 		fromlen = sizeof(from);
 		ret = recvfrom( ip_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen );
@@ -696,7 +696,7 @@ static qboolean NET_GetPacket( netadr_t *net_from, msg_t *net_message, const fd_
 	}
 
 #ifdef USE_IPV6
-	if(ip6_socket != INVALID_SOCKET && FD_ISSET(ip6_socket, fdr))
+	if ( ip6_socket != INVALID_SOCKET && (!fdr || FD_ISSET(ip6_socket, fdr)) )
 	{
 		fromlen = sizeof(from);
 		ret = recvfrom(ip6_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen);
@@ -725,7 +725,7 @@ static qboolean NET_GetPacket( netadr_t *net_from, msg_t *net_message, const fd_
 		}
 	}
 
-	if(multicast6_socket != INVALID_SOCKET && multicast6_socket != ip6_socket && FD_ISSET(multicast6_socket, fdr))
+	if ( multicast6_socket != INVALID_SOCKET && multicast6_socket != ip6_socket && (!fdr || FD_ISSET(multicast6_socket, fdr)) )
 	{
 		fromlen = sizeof(from);
 		ret = recvfrom(multicast6_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen);
@@ -1780,6 +1780,9 @@ static void NET_Config( qboolean enableNetworking ) {
 	}
 
 	if( stop ) {
+#ifndef DEDICATED
+		NET_CancelStaging();
+#endif
 		if ( ip_socket != INVALID_SOCKET ) {
 			closesocket( ip_socket );
 			ip_socket = INVALID_SOCKET;
@@ -1862,43 +1865,73 @@ void NET_Shutdown( void ) {
 }
 
 
-/*
-====================
-NET_Event
-
-Called from NET_Sleep which uses select() to determine which sockets have seen action.
-====================
-*/
-static void NET_Event( const fd_set *fdr )
-{
-	byte bufData[ MAX_MSGLEN_BUF ];
+#ifndef DEDICATED
+// Single producer during presentation, single consumer afterwards. The
+// handoff is protected by the engine lock, not a second socket mutex.
+static struct {
 	netadr_t from;
-	msg_t netmsg;
-	
-	while( 1 )
-	{
-		MSG_Init( &netmsg, bufData, MAX_MSGLEN );
+	msg_t msg;
+	byte data[MAX_MSGLEN_BUF];
+} staged[32];
+static int stagedCount;
+static qboolean renderWait;
 
-		if ( NET_GetPacket( &from, &netmsg, fdr ) )
-		{
-			if ( net_dropsim->value > 0.0f && net_dropsim->value <= 100.0f )
-			{
-				// com_dropsim->value percent of incoming packets get dropped.
-				if ( rand() < (int) (((double) RAND_MAX) / 100.0 * (double) net_dropsim->value) )
-					continue; // drop this packet
-			}
+void NET_SetRenderWait( qboolean waiting ) {
+	renderWait = waiting;
+}
 
-#ifdef DEDICATED
-			Com_RunAndTimeServerPacket( &from, &netmsg );
-#else
-			if ( com_sv_running->integer || com_dedicated->integer )
-				Com_RunAndTimeServerPacket( &from, &netmsg );
-			else
-				CL_PacketEvent( &from, &netmsg );
-#endif
-		}
-		else
+void NET_CancelStaging( void ) {
+	renderWait = qfalse;
+	stagedCount = 0;
+}
+
+void NET_StagePackets( void ) {
+	int limit;
+	if ( !renderWait || !networkingEnabled )
+		return;
+	// Never monopolize a command step or overwrite the oldest packet.
+	// All sockets are nonblocking; leave excess traffic in the OS queue.
+	limit = MIN( stagedCount + 4, ARRAY_LEN( staged ) );
+	while ( stagedCount < limit ) {
+		msg_t *msg = &staged[stagedCount].msg;
+		MSG_Init( msg, staged[stagedCount].data, MAX_MSGLEN );
+		if ( !NET_GetPacket( &staged[stagedCount].from, msg, NULL ) )
 			break;
+		msg->receivedTime = Sys_Milliseconds();
+		stagedCount++;
+	}
+}
+#endif
+
+static void NET_DispatchPacket( const netadr_t *from, msg_t *msg ) {
+	if ( net_dropsim->value > 0.0f && net_dropsim->value <= 100.0f &&
+		rand() < (int)(((double)RAND_MAX) / 100.0 * net_dropsim->value) )
+		return;
+#ifdef DEDICATED
+	Com_RunAndTimeServerPacket( from, msg );
+#else
+	// No blocking socket wait under the lock. Release between packets.
+	Com_LockEngine();
+	if ( com_sv_running->integer || com_dedicated->integer )
+		Com_RunAndTimeServerPacket( from, msg );
+	else
+		CL_PacketEvent( from, msg );
+	Com_UnlockEngine();
+#endif
+}
+
+static void NET_Event( const fd_set *fdr ) {
+	byte data[MAX_MSGLEN_BUF];
+	netadr_t from;
+	msg_t msg;
+	for ( ;; ) {
+		MSG_Init( &msg, data, MAX_MSGLEN );
+		if ( !NET_GetPacket( &from, &msg, fdr ) )
+			break;
+#ifndef DEDICATED
+		msg.receivedTime = Sys_Milliseconds();
+#endif
+		NET_DispatchPacket( &from, &msg );
 	}
 }
 
@@ -1907,7 +1940,7 @@ static void NET_Event( const fd_set *fdr )
 ====================
 NET_Sleep
 
-Sleeps msec or until something happens on the network
+Wait up to timeout microseconds, or poll without sleeping when zero.
 
 Returns qfalse on network event or qtrue in all other cases
 ====================
@@ -1918,6 +1951,16 @@ qboolean NET_Sleep( int timeout )
 	fd_set fdr;
 	int retval;
 	SOCKET highestfd = INVALID_SOCKET;
+#ifndef DEDICATED
+	int i;
+	qboolean hadPackets = stagedCount > 0;
+	if ( hadPackets ) {
+		for ( i = 0; i < stagedCount; i++ )
+			NET_DispatchPacket( &staged[i].from, &staged[i].msg );
+		stagedCount = 0;
+		timeout = 0; // drain newer datagrams too, but don't sleep after work
+	}
+#endif
 
 	if ( timeout < 0 )
 		timeout = 0;
@@ -1943,15 +1986,11 @@ qboolean NET_Sleep( int timeout )
 
 	if ( highestfd == INVALID_SOCKET )
 	{
-#ifdef _WIN32
-		// windows ain't happy when select is called without valid FDs
-		Sleep( timeout / 1000 );
-		return qtrue;
+		if ( timeout )
+			Sys_SleepUs( timeout );
+#ifndef DEDICATED
+		return !hadPackets;
 #else
-		struct timespec req;
-		req.tv_sec = timeout / 1000000;
-		req.tv_nsec = ( timeout % 1000000 ) * 1000;
-		nanosleep( &req, NULL );
 		return qtrue;
 #endif
 	}
@@ -1973,7 +2012,10 @@ qboolean NET_Sleep( int timeout )
 		Com_Printf( S_COLOR_YELLOW "Warning: select() syscall failed: %s\n", 
 			NET_ErrorString() );
 	}
-
+#ifndef DEDICATED
+	if ( hadPackets )
+		return qfalse;
+#endif
 	return qtrue;
 }
 

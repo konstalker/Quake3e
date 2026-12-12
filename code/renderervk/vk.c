@@ -662,6 +662,9 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 			vk.swapchain_images_inited[i] = qtrue; // assume undefined layout
 		}
 	}
+
+	vk.present_mode_name = pmode_to_str( present_mode );
+	ri.Cvar_Set( "r_presentMode", vk.present_mode_name );
 }
 
 
@@ -7358,6 +7361,8 @@ void vk_begin_frame( void )
 {
 	VkCommandBufferBeginInfo begin_info;
 	VkResult res;
+	int timing;
+	int64_t start, acquireUsec;
 
 	if ( vk.frame_count++ ) // might happen during stereo rendering
 		return;
@@ -7368,9 +7373,19 @@ void vk_begin_frame( void )
 
 	vk.cmd = &vk.tess[ vk.cmd_index ];
 
+	timing = backEnd.gpuStats.enabled->integer;
+	if ( timing ) {
+		RB_BeginGPUStats( &backEnd.gpuStats );
+		acquireUsec = 0;
+	}
+
 	if ( vk.cmd->waitForFence ) {
 		vk.cmd->waitForFence = qfalse;
+		if ( timing )
+			start = ri.Microseconds();
 		res = qvkWaitForFences( vk.device, 1, &vk.cmd->rendering_finished_fence, VK_FALSE, 1e10 );
+		if ( timing )
+			RB_AddGPUWait( &backEnd.gpuStats.fence, ri.Microseconds() - start );
 		if ( res != VK_SUCCESS ) {
 			if ( res == VK_ERROR_DEVICE_LOST ) {
 				// silently discard previous command buffer
@@ -7386,7 +7401,11 @@ void vk_begin_frame( void )
 	if ( !ri.CL_IsMinimized() && !vk.cmd->swapchain_image_acquired ) {
 		qboolean retry = qfalse;
 _retry:
+		if ( timing )
+			start = ri.Microseconds();
 		res = qvkAcquireNextImageKHR( vk.device, vk.swapchain, 1 * 1000000000ULL, vk.cmd->image_acquired, VK_NULL_HANDLE, &vk.cmd->swapchain_image_index );
+		if ( timing )
+			acquireUsec += ri.Microseconds() - start; // include retries, not swapchain recreation
 		// when running via RDP: "Application has already acquired the maximum number of images (0x2)"
 		// probably caused by "device lost" errors
 		if ( res < 0 ) {
@@ -7399,6 +7418,8 @@ _retry:
 				ri.Error( ERR_FATAL, "vkAcquireNextImageKHR returned %s", vk_result_string( res ) );
 			}
 		}
+		if ( timing )
+			RB_AddGPUWait( &backEnd.gpuStats.acquire, acquireUsec );
 		vk.cmd->swapchain_image_acquired = qtrue;
 	}
 
@@ -7626,6 +7647,8 @@ void vk_present_frame( void )
 {
 	VkPresentInfoKHR present_info;
 	VkResult res;
+	int timing;
+	int64_t start;
 
 	if ( ri.CL_IsMinimized() || !vk.cmd->swapchain_image_acquired ) {
 		return;
@@ -7647,7 +7670,12 @@ void vk_present_frame( void )
 
 	vk.cmd->swapchain_image_acquired = qfalse;
 
+	timing = backEnd.gpuStats.enabled->integer;
+	if ( timing )
+		start = ri.Microseconds();
 	res = qvkQueuePresentKHR( vk.queue, &present_info );
+	if ( timing )
+		RB_AddGPUWait( &backEnd.gpuStats.present, ri.Microseconds() - start );
 	switch ( res ) {
 		case VK_SUCCESS:
 			break;

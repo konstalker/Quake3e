@@ -90,6 +90,8 @@ void VidMode_RestoreGamma( void );
 // XRandR extension
 qboolean RandR_Init( int x, int y, int w, int h );
 void RandR_Done( void );
+qboolean RandR_IsDisplayEvent( int type );
+void RandR_RefreshMonitors( int w, int h );
 void RandR_UpdateMonitor( int x, int y, int w, int h );
 qboolean RandR_SetMode( int *width, int *height, int *rate );
 void RandR_RestoreMode( void );

@@ -67,32 +67,15 @@ static cvar_t *cl_consoleKeys;
 static int in_eventTime = 0;
 static qboolean mouse_focus;
 
-// offset between the SDL_GetTicks() clock (event timestamps) and the
-// Sys_Milliseconds() clock (engine event times), captured per poll batch
-static int in_eventTimeOffset = 0;
-static qboolean in_eventTimeOffsetValid = qfalse;
-
-/*
-===============
-IN_EventTime
-
-Convert an SDL event timestamp into the Sys_Milliseconds() domain.
-Falls back to the poll time (in_eventTime) when the event carries no
-timestamp or the SDL clock is unavailable.
-===============
-*/
-static int IN_EventTime( const SDL_Event *e )
+// Transfer age, not an absolute timestamp: SDL ticks can wrap independently
+// of the engine clock, and SDL_PollEvent may pump events after our sample.
+static int IN_EventTime( const SDL_Event *e, Uint32 nowTicks )
 {
-	int evTime;
+	Uint32 age = nowTicks - e->common.timestamp;
 
-	if ( !in_eventTimeOffsetValid || !e->common.timestamp ) {
+	if ( !e->common.timestamp || (Sint32)age < 0 || age > (Uint32)in_eventTime )
 		return in_eventTime;
-	}
-	evTime = (int)e->common.timestamp + in_eventTimeOffset;
-	if ( evTime > in_eventTime ) {
-		evTime = in_eventTime;	// clock skew: an event cannot be from the future
-	}
-	return evTime;
+	return (int)( (Uint32)in_eventTime - age );
 }
 
 #define CTRL(a) ((a)-'a'+1)
@@ -1202,14 +1185,12 @@ void HandleEvents( void )
 
 	in_eventTime = Sys_Milliseconds();
 	nowTicks = SDL_GetTicks();
-	in_eventTimeOffsetValid = ( nowTicks != 0 );
-	in_eventTimeOffset = in_eventTime - (int)nowTicks;
 
 	IN_SyncModifiers();
 
 	while ( SDL_PollEvent( &e ) )
 	{
-		evTime = IN_EventTime( &e );
+		evTime = IN_EventTime( &e, nowTicks );
 
 		switch( e.type )
 		{
@@ -1398,13 +1379,25 @@ void HandleEvents( void )
 				Cbuf_ExecuteText( EXEC_NOW, "quit Closed window\n" );
 				break;
 
+#if SDL_VERSION_ATLEAST( 2, 0, 9 )
+			case SDL_DISPLAYEVENT:
+				Com_InvalidateDisplayRefresh();
+				break;
+#endif
 			case SDL_WINDOWEVENT:
 #ifdef DEBUG_EVENTS
 				Com_Printf( "%4i %s\n", e.window.timestamp, eventName( e.window.event ) );
 #endif
 				switch ( e.window.event )
 				{
+#if SDL_VERSION_ATLEAST( 2, 0, 18 )
+					case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+#endif
+					case SDL_WINDOWEVENT_SIZE_CHANGED:
+						Com_InvalidateDisplayRefresh();
+						break;
 					case SDL_WINDOWEVENT_MOVED:
+						Com_InvalidateDisplayRefresh();
 						if ( gw_active && !gw_minimized && !glw_state.isFullscreen ) {
 							Cvar_SetIntegerValue( "vid_xpos", e.window.data1 );
 							Cvar_SetIntegerValue( "vid_ypos", e.window.data2 );
@@ -1415,14 +1408,24 @@ void HandleEvents( void )
 					case SDL_WINDOWEVENT_MINIMIZED:		gw_active = qfalse; gw_minimized = qtrue; break;
 					case SDL_WINDOWEVENT_SHOWN:
 					case SDL_WINDOWEVENT_RESTORED:
-					case SDL_WINDOWEVENT_MAXIMIZED:		gw_minimized = qfalse; break;
+					case SDL_WINDOWEVENT_MAXIMIZED:
+						gw_minimized = qfalse;
+						Com_InvalidateDisplayRefresh();
+						break;
 					// keyboard focus:
-					case SDL_WINDOWEVENT_FOCUS_LOST:	lastKeyDown = 0; Key_ClearStates(); IN_SyncModifiers(); gw_active = qfalse; break;
-					case SDL_WINDOWEVENT_FOCUS_GAINED:	lastKeyDown = 0; Key_ClearStates(); IN_SyncModifiers(); gw_active = qtrue; gw_minimized = qfalse;
-														if ( re.SetColorMappings ) {
-															re.SetColorMappings();
-														}
-														break;
+					case SDL_WINDOWEVENT_FOCUS_LOST:
+					case SDL_WINDOWEVENT_FOCUS_GAINED:
+						lastKeyDown = 0;
+						Key_ClearStates();
+						IN_SyncModifiers();
+						gw_active = ( e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED );
+						Com_InvalidateDisplayRefresh();
+						if ( gw_active ) {
+							gw_minimized = qfalse;
+							if ( re.SetColorMappings )
+								re.SetColorMappings();
+						}
+						break;
 					// mouse focus:
 					case SDL_WINDOWEVENT_ENTER: mouse_focus = qtrue; break;
 					case SDL_WINDOWEVENT_LEAVE: if ( glw_state.isFullscreen ) mouse_focus = qfalse; break;

@@ -68,6 +68,7 @@ typedef struct {
 	int		cursize;
 	int		readcount;
 	int		bit;				// for bitwise reads and writes
+	int		receivedTime;		// local monotonic UDP arrival time, never serialized
 } msg_t;
 
 void MSG_Init( msg_t *buf, byte *data, int length );
@@ -214,6 +215,9 @@ const char	*NET_AdrToStringwPort( const netadr_t *a );
 int         NET_StringToAdr( const char *s, netadr_t *a, netadrtype_t family );
 #ifndef DEDICATED
 qboolean	NET_GetLoopPacket( netsrc_t sock, netadr_t *net_from, msg_t *net_message );
+void NET_SetRenderWait( qboolean waiting );
+void NET_StagePackets( void );
+void NET_CancelStaging( void );
 #endif
 #ifdef USE_IPV6
 void		NET_JoinMulticast6( void );
@@ -1080,6 +1084,7 @@ extern	int		time_frontend;
 extern	int		time_backend;		// renderer backend time
 
 extern	int		com_frameTime;
+extern	int		com_frameFractionUs;
 
 #ifndef DEDICATED
 extern	qboolean	gw_minimized;
@@ -1183,20 +1188,17 @@ qboolean CL_Disconnect( qboolean showMainMenu );
 void CL_ResetOldGame( void );
 void CL_Shutdown( const char *finalmsg, qboolean quit );
 void CL_Frame( int msec, int realMsec );
-void CL_SendCmdAt( int now );
+void CL_SendCmdAt( int now ); // fixed-step commands through now (Sys_Milliseconds domain)
 int CL_CmdMsec( void );
-// fixed client cmd timestep in msec (cl_cmdMsec cvar)
-int Com_PhysicsFPS( void );
-// measured physics step rate (steps/sec), 0 on dedicated builds
-// builds fixed-step usercmds and sends due packets up to "now"
-// (com_frameTime domain); used by the Com_Frame wait-loop pump
+int Com_PhysicsFPS( void ); // command scheduler wakeups/sec, not usercmd count
+void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta );
 qboolean CL_GameCommand( void );
 void CL_KeyEvent (int key, qboolean down, unsigned time);
 
 void CL_CharEvent( int key );
 // char events are for field typing, not game control
 
-void CL_MouseEvent( int dx, int dy /*, int time*/ );
+void CL_MouseEvent( int dx, int dy, int time );
 
 void CL_JoystickEvent( int axis, int value, int time );
 
@@ -1254,6 +1256,7 @@ void SV_Frame( int msec );
 void SV_TrackCvarChanges( void );
 void SV_PacketEvent( const netadr_t *from, msg_t *msg );
 int SV_FrameMsec( void );
+int SV_TickMsec( void ); // next unscaled simulation interval, before residual time
 qboolean SV_GameCommand( void );
 int SV_SendQueuedPackets( void );
 
@@ -1308,6 +1311,7 @@ void	Sys_Init( void );
 void	Sys_QueEvent( int evTime, sysEventType_t evType, int value, int value2, int ptrLength, void *ptr );
 void	Sys_SendKeyEvents( void );
 void	Sys_Sleep( int msec );
+void	Sys_SleepUs( int usec );
 char	*Sys_ConsoleInput( void );
 
 void	NORETURN FORMAT_PRINTF(1, 2) QDECL Sys_Error( const char *error, ... );
@@ -1328,6 +1332,7 @@ qboolean Sys_SetAffinityMask( const uint64_t mask );
 // Sys_Milliseconds should only be used for profiling purposes,
 // any game related timing information should come from event timestamps
 int		Sys_Milliseconds( void );
+int		Sys_MillisecondsFraction( int *fractionUs );
 // monotonic microseconds (differences only; never jumps with wall-clock
 // adjustments). Used for frame/physics pacing deadlines.
 int64_t	Sys_Microseconds( void );
@@ -1382,6 +1387,11 @@ int Sys_DisplayRefreshRate( void );
 int Sys_DisplayRefreshRateMilliHz( void );
 // same, in milli-Hz (59940 for 59.94 Hz) where the platform reports a
 // fractional rate, otherwise Hz*1000; 0 if unavailable
+#ifndef DEDICATED
+void Com_InvalidateDisplayRefresh( void );
+void Com_SetSwapIntervalActive( qboolean active );
+int Com_FrameRateMilliHz( void );
+#endif
 
 // platform thread/mutex primitives (unix_shared.c / win_shared.c)
 typedef struct sysMutex_s sysMutex_t;

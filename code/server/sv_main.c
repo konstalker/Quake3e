@@ -1183,25 +1183,18 @@ static qboolean SV_CheckPaused( void ) {
 }
 
 
-/*
-==================
-SV_FrameMsec
-Return time in millseconds until processing of the next server frame.
-==================
-*/
-int SV_FrameMsec( void )
-{
-	if ( sv_fps )
-	{
-		const int frameMsec = 1000 / sv_fps->integer;
+// Peek without consuming the fractional remainder: the pacer may query
+// repeatedly before the game actually advances (e.g. while paused).
+int SV_TickMsec( void ) {
+	int rate = sv_fps->integer;
+	if ( rate <= 0 )
+		return 1000;
+	return (1000 + (sv.tickRate == rate ? sv.tickRemainder : 0)) / rate;
+}
 
-		if ( frameMsec < sv.timeResidual )
-			return 0;
-		else
-			return frameMsec - sv.timeResidual;
-	}
-	else
-		return 1;
+int SV_FrameMsec( void ) {
+	int remaining = sv_fps ? SV_TickMsec() - sv.timeResidual : 1;
+	return remaining > 0 ? remaining : 0;
 }
 
 
@@ -1312,7 +1305,7 @@ void SV_Frame( int msec ) {
 
 	// if it isn't time for the next frame, do nothing
 
-	frameMsec = (1000 / sv_fps->integer) * com_timescale->value;
+	frameMsec = SV_TickMsec() * com_timescale->value;
 	// don't let it scale below 1ms
 	if (frameMsec < 1)
 	{
@@ -1393,6 +1386,11 @@ void SV_Frame( int msec ) {
 				sv.timeResidual = 0;
 				break;
 			}
+			if ( sv.tickRate != sv_fps->integer ) {
+				sv.tickRate = sv_fps->integer;
+				sv.tickRemainder = 0;
+			}
+			sv.tickRemainder = (sv.tickRemainder + 1000) % sv.tickRate;
 			sv.timeResidual -= frameMsec;
 			simulated += frameMsec;
 			svs.time += frameMsec;
@@ -1400,11 +1398,14 @@ void SV_Frame( int msec ) {
 
 			// let everything in the world think and move
 			VM_Call( gvm, 1, GAME_RUN_FRAME, sv.time );
+			frameMsec = SV_TickMsec() * com_timescale->value;
+			if ( frameMsec < 1 )
+				frameMsec = 1;
 		}
 	}
 
 	if ( com_speeds->integer ) {
-		time_game = Sys_Milliseconds () - startTime;
+		time_game += Sys_Milliseconds () - startTime;
 	}
 
 	// check timeouts

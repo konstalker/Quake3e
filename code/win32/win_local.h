@@ -106,6 +106,7 @@ void	IN_RawMouseEvent( LPARAM lParam );
 
 void	Sys_CreateConsole( const char *title, int xPos, int yPos, qboolean usePos );
 void	Sys_DestroyConsole( void );
+void	Sys_CloseSleepTimer( void );
 
 // Input subsystem
 
@@ -113,6 +114,7 @@ void	IN_Init (void);
 void	IN_Shutdown (void);
 void	IN_JoystickCommands (void);
 
+int		IN_EventTime( DWORD timestamp );
 void	IN_Activate( qboolean active );
 void	IN_Frame( void );
 
@@ -144,7 +146,7 @@ typedef struct
 
 	// when we get a windows message, we store the time off so keyboard processing
 	// can know the exact time of an event
-	unsigned		sysMsgTime;
+	int				sysMsgTime;
 #endif
 } WinVars_t;
 

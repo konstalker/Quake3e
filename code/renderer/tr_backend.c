@@ -1566,7 +1566,7 @@ static const void *RB_SwapBuffers( const void *data ) {
 		backEnd.screenshotMask = 0;
 	}
 
-	ri.GLimp_EndFrame();
+	RB_GLEndFrame( &backEnd.gpuStats );
 
 #ifdef USE_FBO
 	FBO_BindMain();

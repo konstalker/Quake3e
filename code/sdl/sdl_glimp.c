@@ -520,9 +520,10 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 				}
 			}
 
-			if ( SDL_GL_SetSwapInterval( r_swapInterval->integer ) == -1 )
-			{
+			if ( SDL_GL_SetSwapInterval( r_swapInterval->integer ) != 0 ) {
 				Com_DPrintf( "SDL_GL_SetSwapInterval failed: %s\n", SDL_GetError( ) );
+			} else {
+				Com_SetSwapIntervalActive( SDL_GL_GetSwapInterval() != 0 );
 			}
 
 			SDL_GL_GetAttribute( SDL_GL_RED_SIZE, &realColorBits[0] );
@@ -583,6 +584,7 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 	glw_state.window_height = config->vidHeight;
 
 	SDL_WarpMouseInWindow( SDL_window, glw_state.window_width / 2, glw_state.window_height / 2 );
+	Com_InvalidateDisplayRefresh();
 
 	return RSERR_OK;
 }

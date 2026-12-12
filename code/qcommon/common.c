@@ -23,6 +23,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "q_shared.h"
 #include "qcommon.h"
+#include "fair_lock.h"
 #include <setjmp.h>
 #ifndef _WIN32
 #include <netinet/in.h>
@@ -75,37 +76,46 @@ while processing events/packets, executing console commands
 and building the render frame (but not while waiting for the
 GPU in re.EndFrame, and not while sleeping in the frame pacer).
 */
-static sysMutex_t	*com_engineMutex = NULL;
+static sysMutex_t	*com_engineMutex = NULL; // creation flag; locking is the fair ticket lock below
+static fairLock_t	com_engineFairLock;
 static COM_TLS int	com_engineLockDepth = 0;
-static volatile qboolean	com_shuttingDown = qfalse;
+static COM_TLS unsigned	com_engineTicket = 0;
 #ifndef DEDICATED
-static sysThread_t	*com_physicsThread = NULL;
-static qboolean			com_physicsThreaded = qfalse;
+static sysThread_t	*com_physicsThread;
+static qboolean		com_shuttingDown; // protected by com_engineMutex
+static COM_TLS qboolean	com_isPhysics;
+static COM_TLS qboolean	com_measureLocks;
+static COM_TLS int64_t	com_lockWaitUs;
+static cvar_t *com_frameStats, *com_presentMode;
 #endif
 
 void Com_LockEngine( void ) {
-	if ( !com_engineMutex ) {
+	int64_t start = 0;
+	if ( !com_engineMutex || com_engineLockDepth++ )
 		return;
-	}
-	Sys_LockMutex( com_engineMutex );
-	com_engineLockDepth++;
+#ifndef DEDICATED
+	if ( com_measureLocks )
+		start = Sys_Microseconds();
+#endif
+	com_engineTicket = FairLock_TakeTicket( &com_engineFairLock );
+	FairLock_WaitTurn( &com_engineFairLock, com_engineTicket );
+#ifndef DEDICATED
+	if ( com_measureLocks )
+		com_lockWaitUs += Sys_Microseconds() - start;
+#else
+	(void)start;
+#endif
 }
 
 void Com_UnlockEngine( void ) {
-	if ( !com_engineMutex || com_engineLockDepth <= 0 ) {
-		return;
-	}
-	com_engineLockDepth--;
-	Sys_UnlockMutex( com_engineMutex );
+	if ( com_engineLockDepth > 0 && --com_engineLockDepth == 0 )
+		FairLock_Release( &com_engineFairLock, com_engineTicket );
 }
 
 void Com_ForceUnlockEngine( void ) {
-	if ( !com_engineMutex ) {
-		return;
-	}
-	while ( com_engineLockDepth > 0 ) {
-		com_engineLockDepth--;
-		Sys_UnlockMutex( com_engineMutex );
+	if ( com_engineLockDepth ) {
+		com_engineLockDepth = 0;
+		FairLock_Release( &com_engineFairLock, com_engineTicket );
 	}
 }
 
@@ -171,6 +181,8 @@ int		time_backend;		// renderer backend time
 
 static int	lastTime;
 int			com_frameTime;
+int			com_frameFractionUs;
+static int	eventFractionUs;
 static int	com_frameNumber;
 
 qboolean	com_errorEntered = qfalse;
@@ -379,6 +391,9 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 	Com_LockEngine();
 
 	com_errorEntered = qtrue;
+#ifndef DEDICATED
+	NET_CancelStaging(); // longjmp can bypass the normal renderer handoff
+#endif
 
 	Cvar_SetIntegerValue( "com_errorCode", code );
 
@@ -494,7 +509,19 @@ do the appropriate things.
 void Com_Quit_f( void ) {
 	const char *p = Cmd_ArgsFrom( 1 );
 
-	com_shuttingDown = qtrue;	// stop the physics thread at its next check
+#ifndef DEDICATED
+	// A quit command can be nested in Cbuf_Execute or event dispatch. The
+	// worker must be able to acquire the lock to observe the stop request.
+	if ( com_isPhysics ) {
+		com_shuttingDown = qtrue; // Sys_Quit below terminates the process
+	} else if ( com_physicsThread ) {
+		Com_LockEngine();
+		com_shuttingDown = qtrue;
+		Com_ForceUnlockEngine();
+		Sys_WaitThread( com_physicsThread );
+		com_physicsThread = NULL;
+	}
+#endif
 	// don't try to shutdown if we are in a recursive error
 	if ( !com_errorEntered ) {
 		// Some VMs might execute "quit" command directly,
@@ -996,25 +1023,22 @@ int64_t Sys_Microseconds( void )
 
 	if ( !inited )
 	{
-		QueryPerformanceFrequency( &freq );
-		QueryPerformanceCounter( &base );
-		if ( !freq.QuadPart )
-		{
-			return (int64_t)Sys_Milliseconds() * 1000LL; // fallback
+		if ( !QueryPerformanceFrequency( &freq ) || !QueryPerformanceCounter( &base ) ) {
+			freq.QuadPart = 0;
+			base.QuadPart = GetTickCount();
 		}
 		inited = qtrue;
 		return 0;
 	}
 
+	if ( !freq.QuadPart )
+		return (int64_t)(DWORD)(GetTickCount() - (DWORD)base.QuadPart) * 1000;
 	QueryPerformanceCounter( &curr );
-
-	return ((curr.QuadPart - base.QuadPart) * 1000000LL) / freq.QuadPart;
+	curr.QuadPart -= base.QuadPart;
+	// Scale the remainder separately to avoid overflow on long uptimes.
+	return curr.QuadPart / freq.QuadPart * 1000000LL +
+		(curr.QuadPart % freq.QuadPart) * 1000000LL / freq.QuadPart;
 #else
-	// monotonic clock: pacing deadlines must not jump when the wall
-	// clock is adjusted (NTP step, VM suspend/resume). Only differences
-	// are ever used, so the origin does not matter. Sys_Milliseconds()
-	// deliberately stays on gettimeofday: its domain is tied to X11
-	// event timestamps via sys_timeBase (see Sys_XTimeToSysTime).
 	struct timespec ts;
 
 	clock_gettime( CLOCK_MONOTONIC, &ts );
@@ -1367,7 +1391,7 @@ void Z_Free( void *ptr )
 	memzone_t *zone;
 
 	if ( ptr == NULL ) {
-#ifdef _DEBUG
+   #ifdef _DEBUG
 		Com_Error( ERR_DROP, "Z_Free: NULL pointer" );
 #else
 		return;
@@ -2735,7 +2759,7 @@ journaled file
 ===================================================================
 */
 
-#define	MAX_PUSHED_EVENTS 256
+#define	MAX_PUSHED_EVENTS	512
 static int com_pushedEventsHead = 0;
 static int com_pushedEventsTail = 0;
 static sysEvent_t com_pushedEvents[MAX_PUSHED_EVENTS];
@@ -2784,7 +2808,7 @@ EVENT LOOP
 ========================================================================
 */
 
-#define MAX_QUED_EVENTS		128
+#define MAX_QUED_EVENTS		512 // timestamped mouse reports can span a 200 ms hitch
 #define MASK_QUED_EVENTS	( MAX_QUED_EVENTS - 1 )
 
 static sysEvent_t			eventQue[ MAX_QUED_EVENTS ];
@@ -2832,8 +2856,8 @@ void Sys_QueEvent( int evTime, sysEventType_t evType, int value, int value2, int
 		evTime = Sys_Milliseconds();
 	}
 
-	// try to combine all sequential mouse moves in one event
-	if ( evType == SE_MOUSE && lastEvent->evType == SE_MOUSE && eventHead != eventTail ) {
+	// Preserve time boundaries for fixed-step mouse sampling.
+	if ( evType == SE_MOUSE && eventHead != eventTail && lastEvent->evType == SE_MOUSE && lastEvent->evTime == evTime ) {
 		lastEvent->evValue += value;
 		lastEvent->evValue2 += value2;
 		lastEvent->evTime = evTime;
@@ -2881,7 +2905,7 @@ static sysEvent_t Com_GetSystemEvent( void )
 
 	Sys_SendKeyEvents();
 
-	evTime = Sys_Milliseconds();
+	evTime = Sys_MillisecondsFraction( &eventFractionUs );
 
 	// check for console commands
 	s = Sys_ConsoleInput();
@@ -3045,6 +3069,21 @@ void Com_RunAndTimeServerPacket( const netadr_t *evFrom, msg_t *buf ) {
 }
 
 
+#ifndef DEDICATED
+// Under the engine lock. Local commands must reach the server even while
+// the main thread is blocked in present. Client replies stay on the main thread.
+static void Com_DrainServerLoopback( void ) {
+	byte data[MAX_MSGLEN_BUF];
+	msg_t msg;
+	netadr_t from;
+	MSG_Init( &msg, data, MAX_MSGLEN );
+	while ( NET_GetLoopPacket( NS_SERVER, &from, &msg ) ) {
+		if ( com_sv_running->integer )
+			Com_RunAndTimeServerPacket( &from, &msg );
+	}
+}
+#endif
+
 /*
 =================
 Com_EventLoop
@@ -3078,12 +3117,7 @@ int Com_EventLoop( void ) {
 			while ( NET_GetLoopPacket( NS_CLIENT, &evFrom, &buf ) ) {
 				CL_PacketEvent( &evFrom, &buf );
 			}
-			while ( NET_GetLoopPacket( NS_SERVER, &evFrom, &buf ) ) {
-				// if the server just shut down, flush the events
-				if ( com_sv_running->integer ) {
-					Com_RunAndTimeServerPacket( &evFrom, &buf );
-				}
-			}
+			Com_DrainServerLoopback();
 #endif // !DEDICATED
 			Com_UnlockEngine();
 			return ev.evTime;
@@ -3098,7 +3132,7 @@ int Com_EventLoop( void ) {
 			CL_CharEvent( ev.evValue );
 			break;
 		case SE_MOUSE:
-			CL_MouseEvent( ev.evValue, ev.evValue2 /*, ev.evTime*/ );
+			CL_MouseEvent( ev.evValue, ev.evValue2, ev.evTime );
 			break;
 		case SE_JOYSTICK_AXIS:
 			CL_JoystickEvent( ev.evValue, ev.evValue2, ev.evTime );
@@ -4243,18 +4277,23 @@ void Com_Init( char *commandLine ) {
 #ifndef DEDICATED
 	com_maxfps = Cvar_Get( "com_maxfps", "0", 0 ); // no default cap: 0 = unlimited
 	Cvar_CheckRange( com_maxfps, "0", "1000", CV_INTEGER );
-	Cvar_SetDescription( com_maxfps, "Sets maximum frames per second. 0 = unlimited (still floored at ~1000 fps). The cap is paced with a microsecond deadline in Com_Frame, so fractional rates (e.g. 59.94, 240) are hit exactly on average. Ignored while com_fpsSync is enabled. Note this is a software pacing cap, not V-Sync: with r_swapInterval >= 1 the driver already paces to the refresh rate and both pacers together cause judder." );
+	Cvar_SetDescription( com_maxfps, "Software FPS cap. 0 keeps the 1 ms minimum frame period. Use com_fpsSync to follow the display instead." );
 	com_fpsSync = Cvar_Get( "com_fpsSync", "0", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_fpsSync, "0", "1", CV_INTEGER );
-	Cvar_SetDescription( com_fpsSync, "Synchronize the (software) frame rate cap with the current monitor refresh rate, overriding com_maxfps. This is a pacing cap in Com_Frame, not V-Sync: it is ignored while r_swapInterval >= 1 (any driver present-mode pacing, including Vulkan mailbox, already paces to the refresh rate, and double pacing causes judder). The refresh rate is re-queried once per second (fractional rates such as 59.94 Hz are honored where the platform reports them). com_maxfpsUnfocused still applies when the window is unfocused." );
+	Cvar_SetDescription( com_fpsSync, "Follow the monitor refresh rate instead of com_maxfps. Uses software pacing unless GL swap interval or Vulkan FIFO already paces frames. Not V-Sync. Falls back to com_maxfps on query failure." );
+	com_presentMode = Cvar_Get( "r_presentMode", "", CVAR_ROM );
+	Cvar_SetDescription( com_presentMode, "Actual Vulkan swapchain presentation mode (empty for OpenGL)." );
+	com_frameStats = Cvar_Get( "com_frameStats", "0", CVAR_TEMP );
+	Cvar_CheckRange( com_frameStats, "0", "1", CV_INTEGER );
+	Cvar_SetDescription( com_frameStats, "Report frame times, pacing, lock waits, packet polls, command batches and GPU driver waits once per second." );
 	com_physicsFPS = Cvar_Get( "com_physicsFPS", "0", CVAR_ROM );
-	Cvar_SetDescription( com_physicsFPS, "Measured physics step rate (steps per second), updated by the physics thread. Read-only." );
+	Cvar_SetDescription( com_physicsFPS, "Measured command scheduler wakeups/sec, not the number of usercmds or server ticks. Read-only." );
 	com_maxfpsUnfocused = Cvar_Get( "com_maxfpsUnfocused", "60", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_maxfpsUnfocused, "0", "1000", CV_INTEGER );
 	Cvar_SetDescription( com_maxfpsUnfocused, "Sets maximum frames per second in unfocused game window." );
 	com_yieldCPU = Cvar_Get( "com_yieldCPU", "1", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_yieldCPU, "0", "16", CV_INTEGER );
-	Cvar_SetDescription( com_yieldCPU, "Attempt to sleep specified amount of time between rendered frames when game is active, this will greatly reduce CPU load. Use 0 only if you're experiencing some lag." );
+	Cvar_SetDescription( com_yieldCPU, "Maximum sleep between input pumps while pacing a frame, in ms. 0 and 1 both use 1 ms." );
 #endif
 
 #ifdef USE_AFFINITY_MASK
@@ -4431,14 +4470,9 @@ void Com_Init( char *commandLine ) {
 #ifndef DEDICATED
 	// start the independent physics thread: server ticks and
 	// client command/network steps no longer wait for renders
-	com_physicsThread = Sys_CreateThread( "physics", Com_PhysicsThread, NULL );
+	if ( com_engineMutex )
+		com_physicsThread = Sys_CreateThread( "physics", Com_PhysicsThread, NULL );
 	if ( com_physicsThread ) {
-		com_physicsThreaded = qtrue;
-		// above-normal priority (best effort): physics deadlines are
-		// short and the thread yields while waiting, so it cannot
-		// starve the render thread, but it should not be preempted
-		// by background load right at a step boundary
-		Sys_SetThreadPriority( com_physicsThread, 1 );
 		Com_Printf( "Physics thread started\n" );
 	} else {
 		Com_Printf( S_COLOR_YELLOW "WARNING: could not create physics thread, "
@@ -4623,196 +4657,323 @@ void Com_FrameInit( void )
 }
 
 
-/*
-=================
-Com_PhysicsStep
-
-One simulation step batch: server ticks (SV_Frame, itself a
-fixed-timestep accumulator) plus client fixed-step command
-generation/packet sending (CL_SendCmdAt) and queued server
-packet flushing. Runs on the physics thread, or on the main
-thread as fallback if the thread could not be created.
-"now" is in the Sys_Milliseconds/com_frameTime domain.
-=================
-*/
-static volatile int	com_physicsFPSValue = 0;
+static int com_physicsFPSValue;
 
 int Com_PhysicsFPS( void ) {
-	return com_physicsFPSValue;
+	int result;
+	Com_LockEngine();
+	result = com_physicsFPSValue;
+	Com_UnlockEngine();
+	return result;
 }
 
 #ifndef DEDICATED
-static int	physicsLastTime;
-static int	physicsSvAccum;
-static int	physicsStepCount;
-static int	physicsFpsWindowStart;
+#include "frame_pacing.h"
 
-#define COM_PHYSICS_MAX_TICKS_PER_STEP	5
+// Only the main thread touches frame samples. Physics counters are copied
+// under the engine lock once per report, before sorting or printing.
+typedef struct {
+	int count;
+	int64_t sum, peak;
+} timing_t;
 
-static void Com_PhysicsStep( int now ) {
-	int	elapsed;
+typedef struct {
+	timing_t step, interval, lock;
+	int64_t lastStep, dropped;
+	int cmds, maxBatch, minDelta, maxDelta, ticks;
+} simulationStats_t;
 
-	if ( !physicsLastTime ) {
-		physicsLastTime = now;
-	}
-	elapsed = now - physicsLastTime;
+static simulationStats_t simStats;
+static struct {
+	int64_t start, lastFrame, lastPoll;
+	timing_t work, wait, late, lock, poll, refresh;
+	int samples[2048], count, missed;
+} frameStats;
 
-	if ( elapsed < 0 ) {
-		elapsed = 0;
-	}
-	physicsLastTime = now;
-
-	Com_LockEngine();
-
-	// physics FPS measurement: steps executed per second
-	physicsStepCount++;
-	if ( !physicsFpsWindowStart ) {
-		physicsFpsWindowStart = now;
-	} else if ( now - physicsFpsWindowStart >= 1000 ) {
-		com_physicsFPSValue = physicsStepCount * 1000 / ( now - physicsFpsWindowStart );
-		physicsStepCount = 0;
-		physicsFpsWindowStart = now;
-		if ( com_physicsFPS ) {
-			Cvar_SetIntegerValue( "com_physicsFPS", com_physicsFPSValue );
-		}
-	}
-
-	// server ticks: exactly one SV_Frame tick per call, so every
-	// tick does the same amount of work (one GAME_RUN_FRAME plus
-	// fixed per-tick overhead) regardless of scheduling jitter.
-	// SV_Frame would block in Sys_Sleep(-1) when dedicated with
-	// no server running; never sleep indefinitely under the lock.
-	physicsSvAccum += elapsed;
-	{
-		const int	svFps = Cvar_VariableIntegerValue( "sv_fps" );
-
-	if ( svFps > 0 && !( com_dedicated->integer && !com_sv_running->integer ) ) {
-		const int	tickMsec = 1000 / svFps;
-		int		ticks = 0;
-
-		while ( physicsSvAccum >= tickMsec && ticks < COM_PHYSICS_MAX_TICKS_PER_STEP ) {
-			SV_Frame( Com_ModifyMsec( tickMsec ) );
-			physicsSvAccum -= tickMsec;
-			ticks++;
-			// yield the engine lock between ticks of a catch-up burst
-			// so the render thread is not convoyed behind all of them;
-			// SV_Frame returns with consistent state, so this is safe
-			if ( physicsSvAccum >= tickMsec && ticks < COM_PHYSICS_MAX_TICKS_PER_STEP ) {
-				Com_UnlockEngine();
-				Com_LockEngine();
-			}
-		}
-		if ( physicsSvAccum >= tickMsec ) {
-			physicsSvAccum = 0;	// drop backlog after extreme hitches
-		}
-	} else {
-		physicsSvAccum = 0;
-	}
-	}
-
-	// yield the lock once before generating client commands so the
-	// main thread can dispatch fresh key/mouse events first
-	Com_UnlockEngine();
-	Com_LockEngine();
-
-	CL_SendCmdAt( now );
-	SV_SendQueuedPackets();
-
-	Com_UnlockEngine();
+static void Com_Sample( timing_t *s, int64_t us ) {
+	s->sum += us;
+	s->count++;
+	if ( us > s->peak )
+		s->peak = us;
 }
-#endif
+
+static double Com_Mean( const timing_t *s ) {
+	return s->count ? (double)s->sum / s->count : 0;
+}
+
+void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta ) {
+	if ( !com_measureLocks )
+		return;
+	simStats.cmds += count;
+	simStats.dropped += droppedMsec;
+	if ( count > simStats.maxBatch )
+		simStats.maxBatch = count;
+	if ( minDelta && (!simStats.minDelta || minDelta < simStats.minDelta) )
+		simStats.minDelta = minDelta;
+	if ( maxDelta > simStats.maxDelta )
+		simStats.maxDelta = maxDelta;
+}
+
+static int QDECL Com_CompareFrameTime( const void *a, const void *b ) {
+	return *(const int *)a - *(const int *)b;
+}
+
+static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late, int period ) {
+	simulationStats_t sim;
+	int n;
+	int *samples = frameStats.samples;
+	if ( frameStats.lastFrame ) {
+		int64_t delta = now - frameStats.lastFrame;
+		samples[frameStats.count++] = delta > 0x7fffffff ? 0x7fffffff : (int)delta;
+		Com_Sample( &frameStats.work, beforeWait - frameStats.lastFrame );
+		Com_Sample( &frameStats.wait, now - beforeWait );
+		Com_Sample( &frameStats.late, late );
+		Com_Sample( &frameStats.lock, com_lockWaitUs );
+		if ( period && late >= period )
+			frameStats.missed++;
+	}
+	com_lockWaitUs = 0;
+	frameStats.lastFrame = now;
+	n = frameStats.count;
+	if ( !n || (now - frameStats.start < 1000000 && n < ARRAY_LEN( frameStats.samples )) )
+		return;
+
+	Com_LockEngine();
+	sim = simStats;
+	Com_Memset( &simStats, 0, sizeof( simStats ) );
+	simStats.lastStep = sim.lastStep;
+	Com_UnlockEngine();
+	qsort( samples, n, sizeof( *samples ), Com_CompareFrameTime );
+	Com_Printf( "Frame (us) n:%d avg:%.0f p50:%d p95:%d p99:%d p99.9:%d max:%d missed:%d\n",
+		n, Com_Mean( &frameStats.work ) + Com_Mean( &frameStats.wait ), samples[(n-1)/2],
+		samples[(n*95-1)/100], samples[(n*99-1)/100], samples[(n*999-1)/1000], samples[n-1], frameStats.missed );
+	Com_Printf( "Main (us avg/peak) work:%.0f/%.0f wait:%.0f/%.0f late:%.0f/%.0f lock:%.0f/%.0f pollGap:%.0f/%.0f refresh:%d/%.0f\n",
+		Com_Mean( &frameStats.work ), (double)frameStats.work.peak, Com_Mean( &frameStats.wait ), (double)frameStats.wait.peak,
+		Com_Mean( &frameStats.late ), (double)frameStats.late.peak, Com_Mean( &frameStats.lock ), (double)frameStats.lock.peak,
+		Com_Mean( &frameStats.poll ), (double)frameStats.poll.peak, frameStats.refresh.count, (double)frameStats.refresh.peak );
+	Com_Printf( "Physics (us avg/peak) step:%.0f/%.0f interval:%.0f/%.0f lock:%.0f/%.0f sv:%d cmds:%d maxBatch:%d deltaMs:%d..%d droppedMs:%.0f\n",
+		Com_Mean( &sim.step ), (double)sim.step.peak, Com_Mean( &sim.interval ), (double)sim.interval.peak,
+		Com_Mean( &sim.lock ), (double)sim.lock.peak, sim.ticks, sim.cmds, sim.maxBatch, sim.minDelta, sim.maxDelta, (double)sim.dropped );
+	Com_Memset( &frameStats, 0, sizeof( frameStats ) );
+	frameStats.start = frameStats.lastFrame = now;
+}
 
 
-/*
-=================
-Com_PhysicsThread
+// The command and server schedules run on one worker, but neither period
+// is rounded to a multiple of the other (e.g. 50 ms server, 4 ms input).
+typedef struct {
+	int64_t nextCmd, lastTick, fpsStart;
+	int cmdPeriod, wakeups;
+	qboolean background;
+} physicsClock_t;
 
-Independent simulation thread with a stable fixed cadence:
-iterations are deadline-scheduled at exactly cl_cmdMsec
-intervals (microsecond clock), sleeping most of the remainder
-and spinning only the final stretch (at most 1ms, a quarter
-period for sub-4ms steps), yielding the CPU in between so the
-spin cannot starve the render thread on the same core. While
-the window is minimized there is no spinning at all. Overruns
-(step took longer than the period, e.g. lock contention with
-the render thread) drop missed beats and resync instead of
-bursting. Server ticks inside each step are also fixed-size
-(see Com_PhysicsStep).
-Uses Sys_Milliseconds()/Sys_Microseconds() only (never
-Com_Milliseconds(), which pumps OS events owned by the main
-thread).
-=================
-*/
-#ifndef DEDICATED
-static int Com_PhysicsThread( void *data ) {
-	int64_t	nextDeadline;
+static physicsClock_t physics;
 
-	(void)data;
+static int64_t Com_PhysicsStep( void ) {
+	int ticks = 0, period;
+	int64_t now, start, nextTick = 0, wake;
 
-	physicsLastTime = Sys_Milliseconds();
-	physicsSvAccum = 0;
-	physicsStepCount = 0;
-	physicsFpsWindowStart = 0;
-	nextDeadline = Sys_Microseconds();
+	Com_LockEngine();
+	if ( com_shuttingDown ) {
+		Com_UnlockEngine();
+		return 0;
+	}
+	com_measureLocks = com_frameStats->integer != 0;
+	start = now = Sys_Microseconds(); // timestamp after any contention
+	physics.background = gw_minimized;
 
-	while ( !com_shuttingDown ) {
-		int64_t	periodUs, nowUs, sleepUs;
-
-		if ( Q_setjmp( abortframe ) ) {
-			// ERR_DROP/DISCONNECT: Com_Error already shut down
-			// server/client; release lock levels leaked by unwind
-			Com_ForceUnlockEngine();
-			physicsLastTime = Sys_Milliseconds();
-			physicsSvAccum = 0;
-			nextDeadline = Sys_Microseconds();
-			continue;
+	// Client commands first: on a listen server the fresh usercmds are
+	// drained into the server below and consumed by the ticks that follow,
+	// instead of waiting a whole server interval. Server load therefore
+	// cannot delay input generation either.
+	period = CL_CmdMsec() * 1000;
+	if ( period != physics.cmdPeriod ) {
+		physics.nextCmd = now;
+		physics.cmdPeriod = period;
+	}
+	if ( now >= physics.nextCmd ) {
+		if ( com_measureLocks ) {
+			if ( simStats.lastStep )
+				Com_Sample( &simStats.interval, now - simStats.lastStep );
+			simStats.lastStep = now;
 		}
-
-		Com_PhysicsStep( Sys_Milliseconds() );
-
-		periodUs = (int64_t)CL_CmdMsec() * 1000;
-		nowUs = Sys_Microseconds();
-		nextDeadline += periodUs;
-
-		if ( nextDeadline <= nowUs ) {
-			// overrun: drop missed beats and resync
-			nextDeadline = nowUs + periodUs;
+		if ( !physics.fpsStart ) {
+			physics.fpsStart = now;
 		} else {
-			// spin budget: 1ms for period >= 4ms, a quarter period
-			// below that (a 1ms period must not become a pure spin)
-			const int64_t spinUs = periodUs >= 4000 ? 1000 : periodUs / 4;
-			sleepUs = nextDeadline - nowUs;
-			if ( gw_minimized ) {
-				// no busy-wait while minimized: sleep in chunks
-				// until the deadline (Sys_Sleep granularity is
-				// ~1ms, so the last stretch yields instead)
-				while ( !com_shuttingDown && Sys_Microseconds() < nextDeadline ) {
-					int64_t remainUs = nextDeadline - Sys_Microseconds();
-					if ( remainUs > 2000 ) {
-						Sys_Sleep( (int)( ( remainUs - 1000 ) / 1000 ) );
-					} else {
-						Sys_YieldCPU();
-					}
-				}
-			} else {
-				if ( sleepUs > spinUs + 1000 ) {
-					Sys_Sleep( (int)( ( sleepUs - spinUs ) / 1000 ) );
-				}
-				while ( !com_shuttingDown ) {
-					int64_t remainUs = nextDeadline - Sys_Microseconds();
-					if ( remainUs <= 0 ) {
-						break;
-					}
-					if ( remainUs > spinUs ) {
-						Sys_YieldCPU();
-					}
-					// else: tight-spin the final stretch
-				}
+			physics.wakeups++;
+			if ( now - physics.fpsStart >= 1000000 ) {
+				com_physicsFPSValue = (int)((physics.wakeups * 1000000LL + (now - physics.fpsStart) / 2) / (now - physics.fpsStart));
+				physics.wakeups = 0;
+				physics.fpsStart = now;
 			}
 		}
+		if ( com_cl_running->integer ) {
+			NET_StagePackets();
+			CL_SendCmdAt( Sys_Milliseconds() );
+		}
+		physics.nextCmd = Frame_NextStep( physics.nextCmd, Sys_Microseconds(), period );
 	}
 
-	return 0;
+	if ( !com_sv_running->integer ) {
+		physics.lastTick = 0;
+	} else {
+		Com_DrainServerLoopback();
+		if ( !physics.lastTick )
+			physics.lastTick = now;
+		while ( com_sv_running->integer ) {
+			int tickMsec = SV_TickMsec();
+			nextTick = physics.lastTick + tickMsec * 1000;
+			if ( nextTick > now )
+				break;
+			if ( ticks == 5 ) {
+				physics.lastTick = now; // bound catch-up after a stall
+				nextTick = now + tickMsec * 1000;
+				break;
+			}
+			physics.lastTick = nextTick;
+			SV_Frame( Com_ModifyMsec( tickMsec ) );
+			ticks++;
+			// Only give up the lock between actual ticks, not on every
+			// command while playing on a remote server.
+			Com_UnlockEngine();
+			Com_LockEngine();
+			if ( com_shuttingDown ) {
+				Com_UnlockEngine();
+				return 0;
+			}
+			now = Sys_Microseconds();
+		}
+		if ( !com_sv_running->integer )
+			nextTick = physics.lastTick = 0;
+		else
+			SV_SendQueuedPackets();
+	}
+
+	if ( com_measureLocks ) {
+		simStats.ticks += ticks;
+		Com_Sample( &simStats.step, Sys_Microseconds() - start );
+		if ( com_isPhysics ) {
+			Com_Sample( &simStats.lock, com_lockWaitUs );
+			com_lockWaitUs = 0;
+		}
+	}
+	wake = physics.nextCmd;
+	if ( nextTick && nextTick < wake )
+		wake = nextTick;
+	Com_UnlockEngine();
+	return wake;
+}
+
+static int Com_PhysicsThread( void *data ) {
+	(void)data;
+	com_isPhysics = qtrue;
+	for ( ;; ) {
+		int64_t wake;
+		if ( Q_setjmp( abortframe ) ) {
+			Com_ForceUnlockEngine();
+			Com_Memset( &physics, 0, sizeof( physics ) );
+		}
+		wake = Com_PhysicsStep();
+		if ( !wake )
+			return 0;
+		Frame_SleepUntil( wake, physics.background );
+	}
+}
+
+static framePacer_t com_pacer;
+static int displayMilliHz;
+static int64_t retryDisplayUs;
+static qboolean displayDirty = qtrue, displayWarned, glPaced;
+
+void Com_InvalidateDisplayRefresh( void ) {
+	displayDirty = qtrue;
+}
+
+void Com_SetSwapIntervalActive( qboolean active ) {
+	glPaced = active;
+}
+
+int Com_FrameRateMilliHz( void ) {
+	static int syncGeneration;
+	const char *mode;
+	int64_t now;
+	if ( !com_maxfps )
+		return 0;
+	if ( !gw_active && com_maxfpsUnfocused->integer > 0 )
+		return com_maxfpsUnfocused->integer * 1000;
+	if ( !com_fpsSync->integer )
+		return com_maxfps->integer * 1000;
+
+	// MAILBOX can replace queued images without limiting the producer.
+	// FIFO can be selected even when the requested interval was zero.
+	mode = com_presentMode->string;
+	if ( *mode ? !strncmp( mode, "FIFO", 4 ) : glPaced )
+		return 0;
+
+	if ( displayDirty || syncGeneration != com_fpsSync->modificationCount ||
+		(!displayMilliHz && Sys_Microseconds() >= retryDisplayUs) ) {
+		syncGeneration = com_fpsSync->modificationCount;
+		displayDirty = qfalse;
+		now = Sys_Microseconds();
+		displayMilliHz = Sys_DisplayRefreshRateMilliHz();
+		if ( com_measureLocks )
+			Com_Sample( &frameStats.refresh, Sys_Microseconds() - now );
+		if ( displayMilliHz < 1000 || displayMilliHz > 2000000 ) {
+			displayMilliHz = 0;
+			retryDisplayUs = now + 5000000;
+			if ( !displayWarned )
+				Com_Printf( S_COLOR_YELLOW "com_fpsSync: refresh rate unavailable, using com_maxfps\n" );
+			displayWarned = qtrue;
+		} else {
+			displayWarned = qfalse;
+		}
+	}
+	return displayMilliHz ? displayMilliHz : com_maxfps->integer * 1000;
+}
+
+static void Com_PollNetwork( int timeoutUs ) {
+	if ( com_measureLocks ) {
+		int64_t now = Sys_Microseconds();
+		if ( frameStats.lastPoll )
+			Com_Sample( &frameStats.poll, now - frameStats.lastPoll );
+		frameStats.lastPoll = now;
+	}
+	NET_Sleep( timeoutUs );
+}
+
+static void Com_PumpDuringWait( void ) {
+	Com_EventLoop();
+	Cbuf_Execute();
+	if ( !com_physicsThread )
+		Com_PhysicsStep();
+}
+
+static void Com_PaceFrame( qboolean noDelay ) {
+	int64_t beforeWait, now, late = 0;
+	if ( com_measureLocks != (com_frameStats->integer != 0) ) {
+		com_measureLocks = com_frameStats->integer != 0;
+		Com_Memset( &frameStats, 0, sizeof( frameStats ) );
+		Com_LockEngine();
+		Com_Memset( &simStats, 0, sizeof( simStats ) );
+		Com_UnlockEngine();
+		com_lockWaitUs = 0;
+		frameStats.start = Sys_Microseconds();
+	}
+	beforeWait = Sys_Microseconds();
+	if ( noDelay ) {
+		com_pacer.rate = 0;
+		Com_PollNetwork( 0 );
+		now = Sys_Microseconds();
+	} else {
+		int chunk = MAX( 1, com_yieldCPU->integer ) * 1000;
+		Frame_SetRate( &com_pacer, Com_FrameRateMilliHz(), beforeWait );
+		now = Frame_Wait( com_pacer.deadline, chunk, gw_minimized && com_physicsThread,
+			Com_PumpDuringWait, Com_PollNetwork );
+		late = now - com_pacer.deadline;
+		Frame_Advance( &com_pacer, now );
+	}
+	if ( com_measureLocks )
+		Com_ReportFrameStats( now, beforeWait, late, noDelay ? 0 : com_pacer.period );
 }
 #endif
 
@@ -4822,22 +4983,8 @@ Com_Frame
 =================
 */
 void Com_Frame( qboolean noDelay ) {
-
-#ifndef DEDICATED
-	static int64_t	paceDeadlineUs = 0;	// next frame deadline (Sys_Microseconds domain)
-	static int		paceMilliHz = -1;		// effective fps cap (milli-Hz) of the last paced frame, -1 = resync
-	static int		syncedMilliHz = 0;		// cached monitor refresh rate for com_fpsSync
-	static int		nextSyncCheck = 0;
-	static qboolean	syncWarned = qfalse;
-	int64_t			pacePeriodUs = 0;		// >0: pace this frame to an absolute us deadline
-#endif
-	int	msec, realMsec, minMsec;
-	int	sleepMsec;
-	int	timeVal;
-#ifdef DEDICATED
-	int	timeValSV;
-#endif
-
+	int msec, realMsec;
+	int gameMsec;
 	int	timeBeforeFirstEvents;
 	int	timeBeforeServer;
 	int	timeBeforeEvents;
@@ -4847,8 +4994,6 @@ void Com_Frame( qboolean noDelay ) {
 	if ( Q_setjmp( abortframe ) ) {
 		return;			// an ERR_DROP was thrown
 	}
-
-	minMsec = 0; // silent compiler warning
 
 	// bk001204 - init to zero.
 	//  also:  might be clobbered by `longjmp' or `vfork'
@@ -4878,176 +5023,38 @@ void Com_Frame( qboolean noDelay ) {
 	}
 #endif
 
-	//
-	// main event loop
-	//
-	if ( com_speeds->integer ) {
-		timeBeforeFirstEvents = Sys_Milliseconds();
-	}
-
-	// we may want to spin here if things are going too fast
-	if ( com_dedicated->integer ) {
-		minMsec = SV_FrameMsec();
 #ifndef DEDICATED
-		paceDeadlineUs = 0;
-		paceMilliHz = -1;
-#endif
+	if ( !com_dedicated->integer ) {
+		Com_PaceFrame( noDelay );
 	} else {
-#ifndef DEDICATED
-		if ( noDelay ) {
-			minMsec = 0;
-			paceDeadlineUs = 0;
-			paceMilliHz = -1;
-		} else {
-			int	milliHz;
-
-			if ( !gw_active && com_maxfpsUnfocused->integer > 0 ) {
-				milliHz = com_maxfpsUnfocused->integer * 1000;
-			} else {
-				milliHz = com_maxfps->integer * 1000;
-			}
-
-			// com_fpsSync: cap at the current monitor refresh rate,
-			// overriding com_maxfps (the unfocused cap above still
-			// wins when unfocused). Re-queried once per second, so
-			// moving the window to another monitor or changing the
-			// desktop mode applies without a restart. Skipped while
-			// any driver present-mode pacing is active
-			// (r_swapInterval >= 1, including Vulkan mailbox): two
-			// independent pacers at the same rate drift against each
-			// other and drop whole refresh slots.
-			if ( com_fpsSync->integer && Cvar_VariableIntegerValue( "r_swapInterval" ) < 1 && ( gw_active || com_maxfpsUnfocused->integer <= 0 ) ) {
-				if ( com_frameTime >= nextSyncCheck ) {
-					int rr = Sys_DisplayRefreshRateMilliHz();
-					if ( rr > 0 ) {
-						syncedMilliHz = rr;
-						syncWarned = qfalse;
-					} else if ( !syncWarned ) {
-						Com_Printf( S_COLOR_YELLOW "com_fpsSync: monitor refresh rate unavailable, falling back to com_maxfps\n" );
-						syncWarned = qtrue;
-					}
-					nextSyncCheck = com_frameTime + 1000;
-				}
-				if ( syncedMilliHz > 0 ) {
-					milliHz = syncedMilliHz;
-				}
-			}
-
-			if ( milliHz < 0 ) {
-				milliHz = 0;
-			}
-			if ( milliHz > 2000000 ) {
-				milliHz = 2000000;
-			}
-			// microsecond period: fractional rates (59.94 Hz, 240 fps)
-			// are hit exactly, with no integer-msec Bresenham pattern
-			// and no bias accumulator to saturate/unwind after hitches
-			// or cap changes. Unlimited keeps the legacy 1ms floor.
-			pacePeriodUs = milliHz > 0 ? 1000000000LL / milliHz : 1000;
-			if ( pacePeriodUs < 500 ) {
-				pacePeriodUs = 500;
-			}
-			if ( milliHz != paceMilliHz ) {
-				paceMilliHz = milliHz;
-				paceDeadlineUs = Sys_Microseconds();
-			}
-			minMsec = (int)( ( pacePeriodUs + 500 ) / 1000 );
-		}
-#endif
-	}
-
-	// waiting for incoming packets
-	if ( noDelay == qfalse ) {
-#ifndef DEDICATED
-		if ( !com_dedicated->integer && pacePeriodUs > 0 ) {
-			// client frame pacing: wait until the absolute microsecond
-			// deadline, sleeping in com_yieldCPU chunks (pumping events
-			// between chunks, as before) and yielding through the last
-			// 500us instead of busy-spinning on the render core
-			int64_t nowUs = Sys_Microseconds();
-
-			while ( nowUs < paceDeadlineUs ) {
-				int64_t remainUs = paceDeadlineUs - nowUs;
-
-				if ( gw_minimized ) {
-					NET_Sleep( remainUs > 1000000 ? 1000000 : (int)remainUs );
-				} else if ( remainUs > 500 ) {
-					// sleep/pump chunk: com_yieldCPU ms, floored at 1ms
-					// so yieldCPU=0 still polls events every ~1ms
-					const int64_t chunkUs = com_yieldCPU->integer > 0 ? (int64_t)com_yieldCPU->integer * 1000 : 1000;
-
-					if ( remainUs > chunkUs ) {
-						int evTime = Com_EventLoop();
-
-						Cbuf_Execute();
-						if ( !com_physicsThreaded && com_cl_running->integer ) {
-							CL_SendCmdAt( evTime );
-						}
-					}
-					{
-						int64_t sleepUs = remainUs - 500;
-
-						if ( sleepUs > chunkUs ) {
-							sleepUs = chunkUs;
-						}
-						if ( sleepUs > 0 ) {
-							NET_Sleep( (int)sleepUs );
-						} else {
-							Sys_YieldCPU();
-						}
-					}
-				} else {
-					Sys_YieldCPU();
-				}
-				nowUs = Sys_Microseconds();
-			}
-			// advance by exactly one period; on overrun (frame took
-			// longer than the period) drop missed beats and resync
-			// instead of bursting catch-up frames
-			paceDeadlineUs += pacePeriodUs;
-			nowUs = Sys_Microseconds();
-			if ( paceDeadlineUs <= nowUs ) {
-				paceDeadlineUs = nowUs + pacePeriodUs;
-			}
-		} else
-#endif
-		do {
-#ifdef DEDICATED
-		if ( com_sv_running->integer ) {
-			timeValSV = SV_SendQueuedPackets();
-			timeVal = Com_TimeVal( minMsec );
-			if ( timeValSV < timeVal )
-				timeVal = timeValSV;
-		} else {
-			timeVal = Com_TimeVal( minMsec );
-		}
+		com_pacer.rate = 0;
 #else
-		// queued server packets are flushed by the physics thread
-		// (Com_PhysicsStep); here we only pace the render frame
-		timeVal = Com_TimeVal( minMsec );
+	{
 #endif
-		sleepMsec = timeVal;
-#ifndef DEDICATED
-		if ( !gw_minimized && timeVal > com_yieldCPU->integer )
-			sleepMsec = com_yieldCPU->integer;
-		if ( timeVal > sleepMsec ) {
-			int	evTime = Com_EventLoop();
-
-			// pump console commands while waiting for the next
-			// render deadline; client network steps run on the
-			// physics thread (fallback: pump them here)
-			Cbuf_Execute();
-			if ( !com_physicsThreaded && !com_dedicated->integer && com_cl_running->integer ) {
-				CL_SendCmdAt( evTime );
+		int minMsec, remaining;
+		Com_LockEngine();
+		minMsec = SV_FrameMsec();
+		Com_UnlockEngine();
+		do {
+			remaining = Com_TimeVal( minMsec );
+#ifdef DEDICATED
+			if ( com_sv_running->integer ) {
+				int queued = SV_SendQueuedPackets();
+				if ( queued < remaining )
+					remaining = queued;
 			}
-		}
 #endif
-		NET_Sleep( sleepMsec * 1000 - 500 );
-	} while( Com_TimeVal( minMsec ) );
+			NET_Sleep( noDelay ? 0 : remaining * 1000 - 500 );
+		} while ( !noDelay && Com_TimeVal( minMsec ) );
 	}
+
+	if ( com_speeds->integer )
+		timeBeforeFirstEvents = Sys_Milliseconds();
 
 	lastTime = com_frameTime;
 	com_frameTime = Com_EventLoop();
+	// Later input pumps must not change the phase of this render frame.
+	com_frameFractionUs = eventFractionUs;
 	realMsec = com_frameTime - lastTime;
 
 	Cbuf_Execute();
@@ -5067,8 +5074,8 @@ void Com_Frame( qboolean noDelay ) {
 #else
 	// simulation ticks run on the physics thread; step here
 	// only as fallback if the thread could not be created
-	if ( !com_physicsThreaded ) {
-		Com_PhysicsStep( com_frameTime );
+	if ( !com_physicsThread ) {
+		Com_PhysicsStep();
 	}
 #endif
 
@@ -5142,9 +5149,14 @@ void Com_Frame( qboolean noDelay ) {
 
 	Com_LockEngine();
 	NET_FlushPacketQueue( 0 );
-	Com_UnlockEngine();
-
+#ifndef DEDICATED
+	if ( com_physicsFPS->integer != com_physicsFPSValue )
+		Cvar_SetIntegerValue( "com_physicsFPS", com_physicsFPSValue );
+#endif
+	gameMsec = time_game;
+	time_game = 0;
 	Cbuf_Wait();
+	Com_UnlockEngine();
 
 	//
 	// report timing information
@@ -5152,15 +5164,21 @@ void Com_Frame( qboolean noDelay ) {
 	if ( com_speeds->integer ) {
 		int			all, sv, ev, cl;
 
-		all = timeAfter - timeBeforeServer;
+		all = timeAfter - timeBeforeFirstEvents;
 		sv = timeBeforeEvents - timeBeforeServer;
 		ev = timeBeforeServer - timeBeforeFirstEvents + timeBeforeClient - timeBeforeEvents;
 		cl = timeAfter - timeBeforeClient;
-		sv -= time_game;
+#ifdef DEDICATED
+		sv -= gameMsec;
+#else
+		// Threaded game work overlaps rendering, not the main server slice.
+		if ( !com_physicsThread )
+			sv -= gameMsec;
+#endif
 		cl -= time_frontend + time_backend;
 
 		Com_Printf ("frame:%i all:%3i sv:%3i ev:%3i cl:%3i gm:%3i rf:%3i bk:%3i ph:%i\n",
-					 com_frameNumber, all, sv, ev, cl, time_game, time_frontend, time_backend, Com_PhysicsFPS() );
+					 com_frameNumber, all, sv, ev, cl, gameMsec, time_frontend, time_backend, Com_PhysicsFPS() );
 	}
 
 	//

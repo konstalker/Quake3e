@@ -2968,6 +2968,16 @@ static void CL_CheckUserinfo( void ) {
 }
 
 
+// Hand the nonblocking socket reader to the worker while we may block
+// in the driver. Only this thread dispatches the staged messages.
+static void CL_RenderFrame( void ) {
+	NET_SetRenderWait( qtrue );
+	Com_UnlockEngine();
+	SCR_UpdateScreen();
+	Com_LockEngine();
+	NET_SetRenderWait( qfalse );
+}
+
 /*
 ==================
 CL_Frame
@@ -3005,11 +3015,11 @@ void CL_Frame( int msec, int realMsec ) {
 			cls.frametime = msec;
 			cls.realtime += msec;
 			cls.framecount++;
-			Com_UnlockEngine();
-			SCR_UpdateScreen();
-			Com_LockEngine();
+			CL_RenderFrame();
+			Com_UnlockEngine(); // audio/console state is main-thread only
 			S_Update( realMsec );
 			Con_RunConsole();
+			Com_LockEngine();
 			Com_UnlockEngine();
 			return;
 		}
@@ -3115,17 +3125,15 @@ void CL_Frame( int msec, int realMsec ) {
 	// update the screen (lock released inside SCR_UpdateScreen
 	// while submitting to the GPU backend)
 	cls.framecount++;
+	CL_RenderFrame();
+
+	// Audio, cinematics and console scrolling are main-thread only and
+	// never touched by the physics worker; don't block it on them.
 	Com_UnlockEngine();
-	SCR_UpdateScreen();
-	Com_LockEngine();
-
-	// update audio
 	S_Update( realMsec );
-
-	// advance local effects for next frame
 	SCR_RunCinematic();
-
 	Con_RunConsole();
+	Com_LockEngine();
 
 	Com_UnlockEngine();
 }
@@ -3360,6 +3368,14 @@ static void CL_SetScaling( float factor, int captureWidth, int captureHeight ) {
 }
 
 
+// Swapchain recreation can publish cvars from EndFrame, outside the
+// frontend lock. Serialize the cvar update, not the driver call.
+static void CL_RefSetCvar( const char *name, const char *value ) {
+	Com_LockEngine();
+	Cvar_Set( name, value );
+	Com_UnlockEngine();
+}
+
 /*
 ============
 CL_InitRef
@@ -3374,6 +3390,8 @@ static void CL_InitRef( void ) {
 #endif
 
 	CL_InitGLimp_Cvars();
+	Com_SetSwapIntervalActive( r_swapInterval->integer != 0 );
+	Com_InvalidateDisplayRefresh();
 
 	Com_Printf( "----- Initializing Renderer ----\n" );
 
@@ -3445,7 +3463,7 @@ static void CL_InitRef( void ) {
 	rimp.FS_FileExists = FS_FileExists;
 
 	rimp.Cvar_Get = Cvar_Get;
-	rimp.Cvar_Set = Cvar_Set;
+	rimp.Cvar_Set = CL_RefSetCvar;
 	rimp.Cvar_SetValue = Cvar_SetValue;
 	rimp.Cvar_CheckRange = Cvar_CheckRange;
 	rimp.Cvar_SetDescription = Cvar_SetDescription;
@@ -3997,7 +4015,7 @@ void CL_Init( void ) {
 	Cvar_SetDescription( cv, "Specify the maximum allowed ping to a server." );
 
 	cl_lanForcePackets = Cvar_Get( "cl_lanForcePackets", "1", CVAR_ARCHIVE_ND );
-	Cvar_SetDescription( cl_lanForcePackets, "Bypass \\cl_maxpackets for LAN games, send packets every frame." );
+	Cvar_SetDescription( cl_lanForcePackets, "Bypass cl_maxpackets on LAN and send each new command batch immediately." );
 
 	cl_guidServerUniq = Cvar_Get( "cl_guidServerUniq", "1", CVAR_ARCHIVE_ND );
 	Cvar_SetDescription( cl_guidServerUniq, "Makes cl_guid unique for each server." );

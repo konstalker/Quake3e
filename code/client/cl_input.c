@@ -22,38 +22,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // cl.input.c  -- builds an intended movement command to send to the server
 
 #include "client.h"
+#include <limits.h>
 
-/*
-Fixed-timestep usercmd generation (FPS-independent input/physics):
-usercmds are not generated per rendered frame anymore. Instead,
-real elapsed time (com_frameTime domain) is accumulated and one
-usercmd is emitted per fixed cl_cmdMsec window, however many
-render frames happen in between. Each cmd covers exactly one
-window [curWindowStart, curWindowEnd), key down fractions are
-computed from absolute key event timestamps over that window,
-and cmd->serverTime advances by exactly cl_cmdMsec per cmd, so
-the pmove step on the server is constant regardless of the
-render framerate. At most CL_CMD_MAX_CATCHUP_MSEC of backlog is
-simulated per CL_Frame; older time is dropped to avoid bursts
-of stale commands after hitches/pauses.
-*/
-#define CL_CMD_DEFAULT_MSEC	4	// matches the cl_cmdMsec cvar default
+// Local windows use the event clock, not the render frame time. Subtract
+// unsigned timestamps before comparing so the millisecond clock can wrap.
+#define CL_CMD_DEFAULT_MSEC	4
 #define CL_CMD_MAX_CATCHUP_MSEC	200
-#define CL_CMD_MAX_PER_FRAME	32
+#define CL_CMD_RESYNC_MSEC		200	// tolerate ordinary snapshot jitter
 
 static cvar_t	*cl_cmdMsec;
-
-static int	cmdTime;			// end of last emitted cmd window (com_frameTime)
-static int	curWindowStart;
-static int	curWindowEnd;
-static int	lastCmdServerTime;	// last stamped cmd->serverTime, 0 = none
-static int	stampServerDelta;	// physics-local server-time estimate offset: estimate = now + stampServerDelta
-static int	stampDeltaSnapNum;	// cl.snap.messageNum last folded into stampServerDelta
-static qboolean	stampDeltaValid;	// stampServerDelta has been anchored to a snapshot
-static int	currentCmdServerTime;
-static int	lastMouseTime;		// com_frameTime of last mouse consumption
-static int	packetAcc;			// fractional cl_maxpackets accumulator, in step*packets units
-static int	lastPacketCmdTime;	// cmdTime of last sent packet (download gate)
 
 int CL_CmdMsec( void ) {
 	int	v = cl_cmdMsec ? cl_cmdMsec->integer : CL_CMD_DEFAULT_MSEC;
@@ -85,26 +62,6 @@ at the same time.
 ===============================================================================
 */
 
-#define KBUTTON_MAX_INTERVALS	8
-
-typedef struct {
-	int			down[2];		// key nums holding it down
-	unsigned	downtime;		// msec timestamp of current down
-	unsigned	msec;			// legacy lump: msec down from events without
-							// timestamps, or when the interval queue is full
-	qboolean	active;			// current state
-	qboolean	wasPressed;		// set when down, not cleared when up
-	unsigned	intervalStart[KBUTTON_MAX_INTERVALS];
-	unsigned	intervalEnd[KBUTTON_MAX_INTERVALS];
-	int			intervalCount;	// completed [start,end) down intervals not
-							// yet consumed by a cmd window, oldest first
-} kbutton_t;
-
-static kbutton_t in_left, in_right, in_forward, in_back;
-static kbutton_t in_lookup, in_lookdown, in_moveleft, in_moveright;
-static kbutton_t in_strafe, in_speed;
-static kbutton_t in_up, in_down;
-static kbutton_t in_buttons[16];
 
 static cvar_t *cl_nodelta;
 
@@ -132,19 +89,18 @@ static cvar_t *m_forward;
 static cvar_t *m_side;
 static cvar_t *m_filter;
 
-static qboolean in_mlooking;
 
 static void IN_CenterView( void ) {
 	cl.viewangles[PITCH] = -SHORT2ANGLE(cl.snap.ps.delta_angles[PITCH]);
 }
 
 static void IN_MLookDown( void ) {
-	in_mlooking = qtrue;
+	cl.keys.mlooking = qtrue;
 }
 
 
 static void IN_MLookUp( void ) {
-	in_mlooking = qfalse;
+	cl.keys.mlooking = qfalse;
 	if ( !cl_freelook->integer ) {
 		IN_CenterView ();
 	}
@@ -182,14 +138,14 @@ static void IN_KeyDown( kbutton_t *b ) {
 	// save timestamp for partial frame summing
 	c = Cmd_Argv(2);
 	b->downtime = atoi(c);
+	b->consumed = qfalse;
 
 	b->active = qtrue;
 	b->wasPressed = qtrue;
 }
 
 
-static void IN_KeyUp( kbutton_t *b ) {
-	unsigned uptime;
+static qboolean IN_ReleaseKey( kbutton_t *b ) {
 	const char *c;
 	int		k;
 
@@ -200,7 +156,7 @@ static void IN_KeyUp( kbutton_t *b ) {
 		// typed manually at the console, assume for unsticking, so clear all
 		b->down[0] = b->down[1] = 0;
 		b->active = qfalse;
-		return;
+		return qfalse;
 	}
 
 	if ( b->down[0] == k ) {
@@ -208,31 +164,45 @@ static void IN_KeyUp( kbutton_t *b ) {
 	} else if ( b->down[1] == k ) {
 		b->down[1] = 0;
 	} else {
-		return;		// key up without corresponding down (menu pass through)
+		return qfalse;	// key up without corresponding down (menu pass through)
 	}
 	if ( b->down[0] || b->down[1] ) {
-		return;		// some other key is still holding it down
+		return qfalse;	// some other key is still holding it down
 	}
 
 	b->active = qfalse;
+	return qtrue;
+}
 
-	// save the completed down interval with absolute timestamps,
-	// so CL_KeyState() can attribute it to the fixed cmd window(s)
-	// it overlaps, independent of the render framerate
-	c = Cmd_Argv(2);
-	uptime = atoi(c);
-	if ( uptime && b->downtime && uptime > b->downtime ) {
-		if ( b->intervalCount < KBUTTON_MAX_INTERVALS ) {
-			b->intervalStart[b->intervalCount] = b->downtime;
-			b->intervalEnd[b->intervalCount] = uptime;
-			b->intervalCount++;
-		} else {
-			b->msec += uptime - b->downtime;
-		}
-	} else {
-		// no usable timestamps (typed at console): legacy approximation
-		b->msec += CL_CmdMsec() / 2;
+
+// Only movement keys need interval history. Buttons use active/wasPressed.
+static void IN_KeyUp( kbutton_t *b ) {
+	unsigned uptime;
+	int		msec, step;
+
+	if ( !IN_ReleaseKey( b ) ) {
+		return;
 	}
+
+	uptime = atoi( Cmd_Argv( 2 ) );
+	msec = (int)(uptime - b->downtime);
+	if ( uptime && (b->downtime || b->consumed) && msec > 0 ) {
+		if ( b->intervalCount < KBUTTON_MAX_INTERVALS ) {
+			b->intervals[b->intervalCount].start = b->downtime;
+			b->intervals[b->intervalCount].end = uptime;
+			b->intervalCount++;
+			return;
+		}
+	} else if ( b->consumed ) {
+		// A delayed (or synthetic, untimed) release cannot undo or replay
+		// the portion already sampled while the key was still held.
+		return;
+	} else {
+		msec = CL_CmdMsec() / 2;
+	}
+
+	step = CL_CmdMsec();
+	b->msec = msec >= step - b->msec ? step : b->msec + msec;
 }
 
 
@@ -240,173 +210,139 @@ static void IN_KeyUp( kbutton_t *b ) {
 ===============
 CL_KeyState
 
-Returns the fraction of the current fixed cmd window
-[curWindowStart, curWindowEnd) that the key was down, computed
-from absolute key event timestamps. Completed down intervals
-that extend past the window are kept (trimmed) for the next
-window, so splitting time into fixed windows is lossless
-regardless of how many windows are emitted per rendered frame.
+Return the fraction of [time - step, time) spent down. Keep only
+unconsumed time, including for a press that has no release yet.
 ===============
 */
 static float CL_KeyState( kbutton_t *key ) {
-	float	val;
-	int		msec = 0;
+	int		step = cl.cmdTiming.step;
+	unsigned start = cl.cmdTiming.time - step;
+	int		msec = key->msec;
+	int		i, kept = 0;
 
-	while ( key->intervalCount > 0 ) {
-		unsigned	s = key->intervalStart[0];
-		unsigned	e = key->intervalEnd[0];
-		int		overlapStart, overlapEnd;
+	key->msec = 0;
+	for ( i = 0; i < key->intervalCount; i++ ) {
+		int s = (int)(key->intervals[i].start - start);
+		int e = (int)(key->intervals[i].end - start);
 
-		if ( (int)s >= curWindowEnd ) {
-			break;	// starts in a future window
+		if ( e <= 0 ) {
+			// Both edges arrived late. Credit this unseen tap once.
+			int duration = (int)(key->intervals[i].end - key->intervals[i].start);
+			msec += duration < step ? duration : step;
+		} else if ( s < step ) {
+			msec += (e < step ? e : step) - (s > 0 ? s : 0);
 		}
-		if ( (int)e <= curWindowStart ) {
-			// interval lies entirely in windows that were already
-			// consumed before the event was dispatched (main thread
-			// was busy rendering): credit it late (capped at one
-			// window) instead of dropping the press entirely
-			int	dur = (int)e - (int)s;
-			msec += dur < CL_CmdMsec() ? dur : CL_CmdMsec();
-			// pop the oldest interval (same shift as below)
-			{
-				int	i;
-				for ( i = 1; i < key->intervalCount; i++ ) {
-					key->intervalStart[i-1] = key->intervalStart[i];
-					key->intervalEnd[i-1] = key->intervalEnd[i];
-				}
-				key->intervalCount--;
+		if ( e > step ) {
+			key->intervals[kept] = key->intervals[i];
+			if ( s < step ) {
+				key->intervals[kept].start = cl.cmdTiming.time;
 			}
-			continue;
-		}
-		overlapStart = (int)s > curWindowStart ? (int)s : curWindowStart;
-		overlapEnd = (int)e < curWindowEnd ? (int)e : curWindowEnd;
-		if ( overlapEnd > overlapStart ) {
-			msec += overlapEnd - overlapStart;
-		}
-		if ( (int)e <= curWindowEnd ) {
-			// fully consumed: pop the oldest interval
-			int	i;
-			for ( i = 1; i < key->intervalCount; i++ ) {
-				key->intervalStart[i-1] = key->intervalStart[i];
-				key->intervalEnd[i-1] = key->intervalEnd[i];
-			}
-			key->intervalCount--;
-		} else {
-			// extends into the next window: keep the remainder
-			key->intervalStart[0] = curWindowEnd;
-			break;
+			kept++;
 		}
 	}
+	key->intervalCount = kept;
 
 	if ( key->active ) {
-		// still down
-		if ( !key->downtime ) {
-			msec += CL_CmdMsec();	// manual console down: whole window
-		} else if ( (int)key->downtime < curWindowEnd ) {
-			int	s = (int)key->downtime > curWindowStart ? (int)key->downtime : curWindowStart;
-			msec += curWindowEnd - s;
+		int s = key->downtime ? (int)(key->downtime - start) : 0;
+		if ( s < step ) {
+			msec += step - (s > 0 ? s : 0);
+			key->downtime = cl.cmdTiming.time;
+			key->consumed = qtrue;
 		}
 	}
 
-	msec += key->msec;
-	key->msec = 0;
-
-	val = (float)msec / CL_CmdMsec();
-	if ( val < 0 ) {
-		val = 0;
-	}
-	if ( val > 1 ) {
-		val = 1;
-	}
-
-	return val;
+	return msec >= step ? 1.0f : (float)msec / step;
 }
 
 
-static void CL_ClearButtonIntervals( kbutton_t *b ) {
+static void CL_ClearButtonIntervals( kbutton_t *b, unsigned now ) {
 	b->intervalCount = 0;
 	b->msec = 0;
+	b->downtime = now;
+	b->consumed = b->active;
 }
 
-static void CL_ClearAllKeyIntervals( void ) {
-	int	i;
+// Keep held keys across a pause, but not queued taps or mouse/filter data.
+static void CL_DiscardPendingInput( unsigned now ) {
+	unsigned i;
 
-	CL_ClearButtonIntervals( &in_left );
-	CL_ClearButtonIntervals( &in_right );
-	CL_ClearButtonIntervals( &in_forward );
-	CL_ClearButtonIntervals( &in_back );
-	CL_ClearButtonIntervals( &in_lookup );
-	CL_ClearButtonIntervals( &in_lookdown );
-	CL_ClearButtonIntervals( &in_moveleft );
-	CL_ClearButtonIntervals( &in_moveright );
-	CL_ClearButtonIntervals( &in_strafe );
-	CL_ClearButtonIntervals( &in_speed );
-	CL_ClearButtonIntervals( &in_up );
-	CL_ClearButtonIntervals( &in_down );
-	for ( i = 0; i < ARRAY_LEN( in_buttons ); i++ ) {
-		CL_ClearButtonIntervals( &in_buttons[i] );
+	CL_ClearButtonIntervals( &cl.keys.left, now );
+	CL_ClearButtonIntervals( &cl.keys.right, now );
+	CL_ClearButtonIntervals( &cl.keys.forward, now );
+	CL_ClearButtonIntervals( &cl.keys.back, now );
+	CL_ClearButtonIntervals( &cl.keys.lookup, now );
+	CL_ClearButtonIntervals( &cl.keys.lookdown, now );
+	CL_ClearButtonIntervals( &cl.keys.moveleft, now );
+	CL_ClearButtonIntervals( &cl.keys.moveright, now );
+	CL_ClearButtonIntervals( &cl.keys.up, now );
+	CL_ClearButtonIntervals( &cl.keys.down, now );
+	for ( i = 0; i < ARRAY_LEN( cl.keys.buttons ); i++ ) {
+		cl.keys.buttons[i].wasPressed = qfalse;
 	}
+	cl.mouse.first = cl.mouse.count = 0;
+	cl.mouse.carryX = cl.mouse.carryY = 0;
+	cl.mouse.lastTime = now;
 }
 
 
-static void IN_UpDown(void) {IN_KeyDown(&in_up);}
-static void IN_UpUp(void) {IN_KeyUp(&in_up);}
-static void IN_DownDown(void) {IN_KeyDown(&in_down);}
-static void IN_DownUp(void) {IN_KeyUp(&in_down);}
-static void IN_LeftDown(void) {IN_KeyDown(&in_left);}
-static void IN_LeftUp(void) {IN_KeyUp(&in_left);}
-static void IN_RightDown(void) {IN_KeyDown(&in_right);}
-static void IN_RightUp(void) {IN_KeyUp(&in_right);}
-static void IN_ForwardDown(void) {IN_KeyDown(&in_forward);}
-static void IN_ForwardUp(void) {IN_KeyUp(&in_forward);}
-static void IN_BackDown(void) {IN_KeyDown(&in_back);}
-static void IN_BackUp(void) {IN_KeyUp(&in_back);}
-static void IN_LookupDown(void) {IN_KeyDown(&in_lookup);}
-static void IN_LookupUp(void) {IN_KeyUp(&in_lookup);}
-static void IN_LookdownDown(void) {IN_KeyDown(&in_lookdown);}
-static void IN_LookdownUp(void) {IN_KeyUp(&in_lookdown);}
-static void IN_MoveleftDown(void) {IN_KeyDown(&in_moveleft);}
-static void IN_MoveleftUp(void) {IN_KeyUp(&in_moveleft);}
-static void IN_MoverightDown(void) {IN_KeyDown(&in_moveright);}
-static void IN_MoverightUp(void) {IN_KeyUp(&in_moveright);}
+static void IN_UpDown(void) {IN_KeyDown(&cl.keys.up);}
+static void IN_UpUp(void) {IN_KeyUp(&cl.keys.up);}
+static void IN_DownDown(void) {IN_KeyDown(&cl.keys.down);}
+static void IN_DownUp(void) {IN_KeyUp(&cl.keys.down);}
+static void IN_LeftDown(void) {IN_KeyDown(&cl.keys.left);}
+static void IN_LeftUp(void) {IN_KeyUp(&cl.keys.left);}
+static void IN_RightDown(void) {IN_KeyDown(&cl.keys.right);}
+static void IN_RightUp(void) {IN_KeyUp(&cl.keys.right);}
+static void IN_ForwardDown(void) {IN_KeyDown(&cl.keys.forward);}
+static void IN_ForwardUp(void) {IN_KeyUp(&cl.keys.forward);}
+static void IN_BackDown(void) {IN_KeyDown(&cl.keys.back);}
+static void IN_BackUp(void) {IN_KeyUp(&cl.keys.back);}
+static void IN_LookupDown(void) {IN_KeyDown(&cl.keys.lookup);}
+static void IN_LookupUp(void) {IN_KeyUp(&cl.keys.lookup);}
+static void IN_LookdownDown(void) {IN_KeyDown(&cl.keys.lookdown);}
+static void IN_LookdownUp(void) {IN_KeyUp(&cl.keys.lookdown);}
+static void IN_MoveleftDown(void) {IN_KeyDown(&cl.keys.moveleft);}
+static void IN_MoveleftUp(void) {IN_KeyUp(&cl.keys.moveleft);}
+static void IN_MoverightDown(void) {IN_KeyDown(&cl.keys.moveright);}
+static void IN_MoverightUp(void) {IN_KeyUp(&cl.keys.moveright);}
 
-static void IN_SpeedDown(void) {IN_KeyDown(&in_speed);}
-static void IN_SpeedUp(void) {IN_KeyUp(&in_speed);}
-static void IN_StrafeDown(void) {IN_KeyDown(&in_strafe);}
-static void IN_StrafeUp(void) {IN_KeyUp(&in_strafe);}
+static void IN_SpeedDown(void) {IN_KeyDown(&cl.keys.speed);}
+static void IN_SpeedUp(void) {IN_ReleaseKey(&cl.keys.speed);}
+static void IN_StrafeDown(void) {IN_KeyDown(&cl.keys.strafe);}
+static void IN_StrafeUp(void) {IN_ReleaseKey(&cl.keys.strafe);}
 
-static void IN_Button0Down(void) {IN_KeyDown(&in_buttons[0]);}
-static void IN_Button0Up(void) {IN_KeyUp(&in_buttons[0]);}
-static void IN_Button1Down(void) {IN_KeyDown(&in_buttons[1]);}
-static void IN_Button1Up(void) {IN_KeyUp(&in_buttons[1]);}
-static void IN_Button2Down(void) {IN_KeyDown(&in_buttons[2]);}
-static void IN_Button2Up(void) {IN_KeyUp(&in_buttons[2]);}
-static void IN_Button3Down(void) {IN_KeyDown(&in_buttons[3]);}
-static void IN_Button3Up(void) {IN_KeyUp(&in_buttons[3]);}
-static void IN_Button4Down(void) {IN_KeyDown(&in_buttons[4]);}
-static void IN_Button4Up(void) {IN_KeyUp(&in_buttons[4]);}
-static void IN_Button5Down(void) {IN_KeyDown(&in_buttons[5]);}
-static void IN_Button5Up(void) {IN_KeyUp(&in_buttons[5]);}
-static void IN_Button6Down(void) {IN_KeyDown(&in_buttons[6]);}
-static void IN_Button6Up(void) {IN_KeyUp(&in_buttons[6]);}
-static void IN_Button7Down(void) {IN_KeyDown(&in_buttons[7]);}
-static void IN_Button7Up(void) {IN_KeyUp(&in_buttons[7]);}
-static void IN_Button8Down(void) {IN_KeyDown(&in_buttons[8]);}
-static void IN_Button8Up(void) {IN_KeyUp(&in_buttons[8]);}
-static void IN_Button9Down(void) {IN_KeyDown(&in_buttons[9]);}
-static void IN_Button9Up(void) {IN_KeyUp(&in_buttons[9]);}
-static void IN_Button10Down(void) {IN_KeyDown(&in_buttons[10]);}
-static void IN_Button10Up(void) {IN_KeyUp(&in_buttons[10]);}
-static void IN_Button11Down(void) {IN_KeyDown(&in_buttons[11]);}
-static void IN_Button11Up(void) {IN_KeyUp(&in_buttons[11]);}
-static void IN_Button12Down(void) {IN_KeyDown(&in_buttons[12]);}
-static void IN_Button12Up(void) {IN_KeyUp(&in_buttons[12]);}
-static void IN_Button13Down(void) {IN_KeyDown(&in_buttons[13]);}
-static void IN_Button13Up(void) {IN_KeyUp(&in_buttons[13]);}
-static void IN_Button14Down(void) {IN_KeyDown(&in_buttons[14]);}
-static void IN_Button14Up(void) {IN_KeyUp(&in_buttons[14]);}
-static void IN_Button15Down(void) {IN_KeyDown(&in_buttons[15]);}
-static void IN_Button15Up(void) {IN_KeyUp(&in_buttons[15]);}
+static void IN_Button0Down(void) {IN_KeyDown(&cl.keys.buttons[0]);}
+static void IN_Button0Up(void) {IN_ReleaseKey(&cl.keys.buttons[0]);}
+static void IN_Button1Down(void) {IN_KeyDown(&cl.keys.buttons[1]);}
+static void IN_Button1Up(void) {IN_ReleaseKey(&cl.keys.buttons[1]);}
+static void IN_Button2Down(void) {IN_KeyDown(&cl.keys.buttons[2]);}
+static void IN_Button2Up(void) {IN_ReleaseKey(&cl.keys.buttons[2]);}
+static void IN_Button3Down(void) {IN_KeyDown(&cl.keys.buttons[3]);}
+static void IN_Button3Up(void) {IN_ReleaseKey(&cl.keys.buttons[3]);}
+static void IN_Button4Down(void) {IN_KeyDown(&cl.keys.buttons[4]);}
+static void IN_Button4Up(void) {IN_ReleaseKey(&cl.keys.buttons[4]);}
+static void IN_Button5Down(void) {IN_KeyDown(&cl.keys.buttons[5]);}
+static void IN_Button5Up(void) {IN_ReleaseKey(&cl.keys.buttons[5]);}
+static void IN_Button6Down(void) {IN_KeyDown(&cl.keys.buttons[6]);}
+static void IN_Button6Up(void) {IN_ReleaseKey(&cl.keys.buttons[6]);}
+static void IN_Button7Down(void) {IN_KeyDown(&cl.keys.buttons[7]);}
+static void IN_Button7Up(void) {IN_ReleaseKey(&cl.keys.buttons[7]);}
+static void IN_Button8Down(void) {IN_KeyDown(&cl.keys.buttons[8]);}
+static void IN_Button8Up(void) {IN_ReleaseKey(&cl.keys.buttons[8]);}
+static void IN_Button9Down(void) {IN_KeyDown(&cl.keys.buttons[9]);}
+static void IN_Button9Up(void) {IN_ReleaseKey(&cl.keys.buttons[9]);}
+static void IN_Button10Down(void) {IN_KeyDown(&cl.keys.buttons[10]);}
+static void IN_Button10Up(void) {IN_ReleaseKey(&cl.keys.buttons[10]);}
+static void IN_Button11Down(void) {IN_KeyDown(&cl.keys.buttons[11]);}
+static void IN_Button11Up(void) {IN_ReleaseKey(&cl.keys.buttons[11]);}
+static void IN_Button12Down(void) {IN_KeyDown(&cl.keys.buttons[12]);}
+static void IN_Button12Up(void) {IN_ReleaseKey(&cl.keys.buttons[12]);}
+static void IN_Button13Down(void) {IN_KeyDown(&cl.keys.buttons[13]);}
+static void IN_Button13Up(void) {IN_ReleaseKey(&cl.keys.buttons[13]);}
+static void IN_Button14Down(void) {IN_KeyDown(&cl.keys.buttons[14]);}
+static void IN_Button14Up(void) {IN_ReleaseKey(&cl.keys.buttons[14]);}
+static void IN_Button15Down(void) {IN_KeyDown(&cl.keys.buttons[15]);}
+static void IN_Button15Up(void) {IN_ReleaseKey(&cl.keys.buttons[15]);}
 
 
 //==========================================================================
@@ -424,18 +360,18 @@ static void CL_AdjustAngles( void ) {
 
 	// fixed cmd window, scaled by timescale like the old frametime
 	// was, but independent of the render framerate
-	speed = 0.001f * CL_CmdMsec() * com_timescale->value;
-	if ( in_speed.active ) {
+	speed = 0.001f * cl.cmdTiming.step * com_timescale->value;
+	if ( cl.keys.speed.active ) {
 		speed *= cl_anglespeedkey->value;
 	}
 
-	if ( !in_strafe.active ) {
-		cl.viewangles[YAW] -= speed*cl_yawspeed->value*CL_KeyState (&in_right);
-		cl.viewangles[YAW] += speed*cl_yawspeed->value*CL_KeyState (&in_left);
+	if ( !cl.keys.strafe.active ) {
+		cl.viewangles[YAW] -= speed*cl_yawspeed->value*CL_KeyState (&cl.keys.right);
+		cl.viewangles[YAW] += speed*cl_yawspeed->value*CL_KeyState (&cl.keys.left);
 	}
 
-	cl.viewangles[PITCH] -= speed*cl_pitchspeed->value * CL_KeyState (&in_lookup);
-	cl.viewangles[PITCH] += speed*cl_pitchspeed->value * CL_KeyState (&in_lookdown);
+	cl.viewangles[PITCH] -= speed*cl_pitchspeed->value * CL_KeyState (&cl.keys.lookup);
+	cl.viewangles[PITCH] += speed*cl_pitchspeed->value * CL_KeyState (&cl.keys.lookdown);
 }
 
 
@@ -455,7 +391,7 @@ static void CL_KeyMove( usercmd_t *cmd ) {
 	// the walking flag is to keep animations consistent
 	// even during acceleration and deceleration
 	//
-	if ( in_speed.active ^ cl_run->integer ) {
+	if ( cl.keys.speed.active ^ cl_run->integer ) {
 		movespeed = 127;
 		cmd->buttons &= ~BUTTON_WALKING;
 	} else {
@@ -466,20 +402,20 @@ static void CL_KeyMove( usercmd_t *cmd ) {
 	forward = 0;
 	side = 0;
 	up = 0;
-	if ( in_strafe.active ) {
-		side += movespeed * CL_KeyState (&in_right);
-		side -= movespeed * CL_KeyState (&in_left);
+	if ( cl.keys.strafe.active ) {
+		side += movespeed * CL_KeyState (&cl.keys.right);
+		side -= movespeed * CL_KeyState (&cl.keys.left);
 	}
 
-	side += movespeed * CL_KeyState (&in_moveright);
-	side -= movespeed * CL_KeyState (&in_moveleft);
+	side += movespeed * CL_KeyState (&cl.keys.moveright);
+	side -= movespeed * CL_KeyState (&cl.keys.moveleft);
 
 
-	up += movespeed * CL_KeyState (&in_up);
-	up -= movespeed * CL_KeyState (&in_down);
+	up += movespeed * CL_KeyState (&cl.keys.up);
+	up -= movespeed * CL_KeyState (&cl.keys.down);
 
-	forward += movespeed * CL_KeyState (&in_forward);
-	forward -= movespeed * CL_KeyState (&in_back);
+	forward += movespeed * CL_KeyState (&cl.keys.forward);
+	forward -= movespeed * CL_KeyState (&cl.keys.back);
 
 	cmd->forwardmove = ClampCharMove( forward );
 	cmd->rightmove = ClampCharMove( side );
@@ -487,20 +423,60 @@ static void CL_KeyMove( usercmd_t *cmd ) {
 }
 
 
+static clMouseSample_t *CL_MouseSample( unsigned index ) {
+	return &cl.mouse.samples[(cl.mouse.first + index) % CL_MOUSE_QUEUE_SIZE];
+}
+
 /*
 =================
 CL_MouseEvent
 =================
 */
-void CL_MouseEvent( int dx, int dy /*, int time*/ ) {
+void CL_MouseEvent( int dx, int dy, int time ) {
+	clMouseSample_t *sample;
+	unsigned i, pos;
+
 	if ( Key_GetCatcher() & KEYCATCH_UI ) {
 		VM_Call( uivm, 2, UI_MOUSE_EVENT, dx, dy );
+		return;
 	} else if ( Key_GetCatcher() & KEYCATCH_CGAME ) {
 		VM_Call( cgvm, 2, CG_MOUSE_EVENT, dx, dy );
-	} else {
-		cl.mouseDx[cl.mouseIndex] += dx;
-		cl.mouseDy[cl.mouseIndex] += dy;
+		return;
 	}
+
+	// Normally just append. A late event must not get stuck behind a
+	// future sample, and only identical timestamps can share a bucket.
+	for ( pos = cl.mouse.count; pos > 0; pos-- ) {
+		sample = CL_MouseSample( pos - 1 );
+		if ( sample->time == (unsigned)time ) {
+			sample->dx += dx;
+			sample->dy += dy;
+			return;
+		}
+		if ( (int)(time - sample->time) > 0 ) {
+			break;
+		}
+	}
+
+	if ( cl.mouse.count == CL_MOUSE_QUEUE_SIZE ) {
+		// On overflow sacrifice timing of the oldest motion, not distance.
+		sample = CL_MouseSample( 1 );
+		sample->dx += CL_MouseSample( 0 )->dx;
+		sample->dy += CL_MouseSample( 0 )->dy;
+		cl.mouse.first++;
+		cl.mouse.count--;
+		if ( pos > 0 ) {
+			pos--;
+		}
+	}
+	for ( i = cl.mouse.count; i > pos; i-- ) {
+		*CL_MouseSample( i ) = *CL_MouseSample( i - 1 );
+	}
+	sample = CL_MouseSample( pos );
+	sample->time = time;
+	sample->dx = dx;
+	sample->dy = dy;
+	cl.mouse.count++;
 }
 
 
@@ -529,25 +505,25 @@ static void CL_JoystickMove( usercmd_t *cmd ) {
 	//int		movespeed;
 	float	anglespeed;
 
-	if ( in_speed.active ^ cl_run->integer ) {
+	if ( cl.keys.speed.active ^ cl_run->integer ) {
 		//movespeed = 2;
 	} else {
 		//movespeed = 1;
 		cmd->buttons |= BUTTON_WALKING;
 	}
 
-	anglespeed = 0.001f * CL_CmdMsec() * com_timescale->value;
-	if ( in_speed.active ) {
+	anglespeed = 0.001f * cl.cmdTiming.step * com_timescale->value;
+	if ( cl.keys.speed.active ) {
 		anglespeed *= cl_anglespeedkey->value;
 	}
 
-	if ( !in_strafe.active ) {
+	if ( !cl.keys.strafe.active ) {
 		cl.viewangles[YAW] += anglespeed * cl_yawspeed->value * cl.joystickAxis[AXIS_SIDE];
 	} else {
 		cmd->rightmove = ClampCharMove( cmd->rightmove + cl.joystickAxis[AXIS_SIDE] );
 	}
 
-	if ( in_mlooking ) {
+	if ( cl.keys.mlooking ) {
 		cl.viewangles[PITCH] += anglespeed * cl_pitchspeed->value * cl.joystickAxis[AXIS_FORWARD];
 	} else {
 		cmd->forwardmove = ClampCharMove( cmd->forwardmove + cl.joystickAxis[AXIS_FORWARD] );
@@ -564,43 +540,41 @@ CL_MouseMove
 */
 static void CL_MouseMove( usercmd_t *cmd )
 {
+	int64_t dx = 0, dy = 0;
 	float mx, my;
-	int accumMsec;
+	unsigned accumMsec;
 
-	// time over which the accumulated mouse delta was collected;
-	// used as the acceleration rate denominator instead of the
-	// render frame duration, so accel does not depend on FPS.
-	// Measured in the fixed-window domain (curWindowEnd of the cmd
-	// consuming the delta minus the window end of the previous
-	// consuming cmd), not from the batch call time: at most calls
-	// several cmds are emitted at once with the same "now", and
-	// most physics steps carry no new mouse data at all.
-	accumMsec = curWindowEnd - lastMouseTime;
-	if ( accumMsec < 1 ) {
+	// A motion report ends at its timestamp. Consume it once, in the
+	// first window ending at or after that time (also handles late input).
+	while ( cl.mouse.count ) {
+		const clMouseSample_t *sample = CL_MouseSample( 0 );
+		if ( (int)(sample->time - cl.cmdTiming.time) > 0 ) {
+			break;
+		}
+		dx += sample->dx;
+		dy += sample->dy;
+		cl.mouse.first++;
+		cl.mouse.count--;
+	}
+
+	// Carry only the unapplied half. Toggling m_filter neither replays
+	// unfiltered motion nor loses the tail of the last filtered window.
+	mx = cl.mouse.carryX;
+	my = cl.mouse.carryY;
+	cl.mouse.carryX = m_filter->integer ? dx * 0.5f : 0;
+	cl.mouse.carryY = m_filter->integer ? dy * 0.5f : 0;
+	mx += dx - cl.mouse.carryX;
+	my += dy - cl.mouse.carryY;
+	if ( mx == 0.0f && my == 0.0f ) {
+		return;
+	}
+
+	// Acceleration measures elapsed cmd time, not render or batch time.
+	accumMsec = cl.cmdTiming.time - cl.mouse.lastTime;
+	if ( !accumMsec ) {
 		accumMsec = 1;
 	}
-
-	// allow mouse smoothing
-	if (m_filter->integer)
-	{
-		mx = (cl.mouseDx[0] + cl.mouseDx[1]) * 0.5f;
-		my = (cl.mouseDy[0] + cl.mouseDy[1]) * 0.5f;
-	}
-	else
-	{
-		mx = cl.mouseDx[cl.mouseIndex];
-		my = cl.mouseDy[cl.mouseIndex];
-	}
-
-	cl.mouseIndex ^= 1;
-	cl.mouseDx[cl.mouseIndex] = 0;
-	cl.mouseDy[cl.mouseIndex] = 0;
-
-	if (mx == 0.0f && my == 0.0f)
-		return; // no new data: keep lastMouseTime so the interval
-		        // keeps measuring since the last consuming cmd
-
-	lastMouseTime = curWindowEnd;
+	cl.mouse.lastTime = cl.cmdTiming.time;
 
 	if ( cl_mouseAccel->value != 0.0f )
 	{
@@ -658,12 +632,12 @@ static void CL_MouseMove( usercmd_t *cmd )
 	my *= cl.cgameSensitivity;
 
 	// add mouse X/Y movement to cmd
-	if ( in_strafe.active )
+	if ( cl.keys.strafe.active )
 		cmd->rightmove = ClampCharMove( cmd->rightmove + m_side->value * mx );
 	else
 		cl.viewangles[YAW] -= m_yaw->value * mx;
 
-	if ( (in_mlooking || cl_freelook->integer) && !in_strafe.active )
+	if ( (cl.keys.mlooking || cl_freelook->integer) && !cl.keys.strafe.active )
 		cl.viewangles[PITCH] += m_pitch->value * my;
 	else
 		cmd->forwardmove = ClampCharMove( cmd->forwardmove - m_forward->value * my );
@@ -676,18 +650,18 @@ CL_CmdButtons
 ==============
 */
 static void CL_CmdButtons( usercmd_t *cmd ) {
-	int		i;
+	unsigned i;
 
 	//
 	// figure button bits
 	// send a button bit even if the key was pressed and released in
 	// less than a frame
 	//
-	for ( i = 0 ; i < ARRAY_LEN( in_buttons ); i++ ) {
-		if ( in_buttons[i].active || in_buttons[i].wasPressed ) {
+	for ( i = 0 ; i < ARRAY_LEN( cl.keys.buttons ); i++ ) {
+		if ( cl.keys.buttons[i].active || cl.keys.buttons[i].wasPressed ) {
 			cmd->buttons |= 1 << i;
 		}
-		in_buttons[i].wasPressed = qfalse;
+		cl.keys.buttons[i].wasPressed = qfalse;
 	}
 
 	if ( Key_GetCatcher() ) {
@@ -713,11 +687,7 @@ static void CL_FinishMove( usercmd_t *cmd ) {
 	// copy the state that the cgame is currently sending
 	cmd->weapon = cl.cgameUserCmdValue;
 
-	// send the current server time so the amount of movement
-	// can be determined without allowing cheating; this is the
-	// fixed-step stamp computed in CL_CreateNewCommands(), which
-	// advances by exactly cl_cmdMsec per cmd
-	cmd->serverTime = currentCmdServerTime ? currentCmdServerTime : cl.serverTime;
+	cmd->serverTime = (int)cl.cmdTiming.lastStamp;
 
 	for (i=0 ; i<3 ; i++) {
 		cmd->angles[i] = ANGLE2SHORT(cl.viewangles[i]);
@@ -777,82 +747,44 @@ static usercmd_t CL_CreateCmd( void ) {
 
 /*
 =================
-CL_ServerTimeEstimateAt
+CL_UpdateCmdClock
 
-Physics-local estimate of current server time for cmd stamps.
-
-cl.serverTime is only updated once per rendered frame
-(CL_SetCGameTime), so stamping cmds from it makes the pmove
-step pattern (in particular the doubled catch-up steps)
-depend on the render framerate. Instead, maintain a delta
-between the "now" domain (Sys_Milliseconds/com_frameTime,
-the domain cmd windows already use) and server time here,
-on the cmd-generation cadence: each newly observed snapshot
-nudges the delta toward snap.serverTime - now (reset on
-huge disagreement, halved when far, +-2msec when close,
-like CL_AdjustTimeDelta), and the estimate extrapolates at
-real time between snapshots. The resulting stamp sequence
-depends on snapshot arrival times and the fixed cmd cadence
-only, not on how many frames were rendered in between.
+Observe a snapshot once, against its local observation time, even if no
+window is due. Never compare a historical window directly to this "now".
 =================
 */
-static int CL_ServerTimeEstimateAt( int now ) {
-	if ( cl.snap.valid && ( !stampDeltaValid || cl.snap.messageNum != stampDeltaSnapNum ) ) {
-		int	newDelta = cl.snap.serverTime - now;
-		int	deltaDelta = abs( newDelta - stampServerDelta );
+static void CL_UpdateCmdClock( unsigned now, int dropped ) {
+	clCmdTiming_t *t = &cl.cmdTiming;
+	unsigned offset;
+	int error;
 
-		stampDeltaSnapNum = cl.snap.messageNum;
-		stampDeltaValid = qtrue;
-
-		if ( !lastCmdServerTime || deltaDelta > 500 ) {
-			stampServerDelta = newDelta;
-		} else if ( deltaDelta > 100 ) {
-			// fast adjust, cut the difference in half
-			stampServerDelta = ( stampServerDelta + newDelta ) >> 1;
-		} else if ( deltaDelta > 2 ) {
-			// slow drift toward the snapshot-implied delta
-			stampServerDelta += newDelta > stampServerDelta ? 2 : -2;
-		} else {
-			stampServerDelta = newDelta;
+	if ( !cl.snap.valid || (t->haveSnapshot && cl.snap.messageNum == t->snapNum) ) {
+		// A listen server also discards simulation time on a long stall.
+		if ( dropped && com_sv_running->integer ) {
+			t->serverDelta -= dropped;
 		}
+		return;
 	}
 
-	if ( !stampDeltaValid ) {
-		return cl.serverTime;	// no snapshot observed yet
+	offset = (unsigned)cl.snap.serverTime - (cl.snap.receivedTime ? (unsigned)cl.snap.receivedTime : now);
+	error = (int)(offset - t->serverDelta);
+	if ( !t->haveSnapshot || (int)(cl.snap.serverTime - t->snapTime) < 0 ||
+		((cl.snap.snapFlags ^ t->snapFlags) & SNAPFLAG_SERVERCOUNT) ) {
+		// Priming commands and commands from the previous map don't
+		// establish the new level's clock (zero is a valid timestamp).
+		t->haveStamp = qfalse;
+		t->serverDelta = offset;
+	} else if ( dropped || error > 500 || error < -500 ) {
+		t->serverDelta = offset;
+	} else if ( error > 100 || error < -100 ) {
+		t->serverDelta += error / 2;
+	} else {
+		t->serverDelta += error > 2 ? 2 : error < -2 ? -2 : error;
 	}
-	return now + stampServerDelta;
-}
-
-
-/*
-=================
-CL_NextCmdServerTime
-
-Returns the serverTime stamp for the next fixed-step cmd.
-Stamps advance by exactly step msec per cmd (so the server
-pmove step is constant at any render framerate). When the
-physics-local server-time estimate (CL_ServerTimeEstimateAt)
-jumps ahead (new snapshot, lag spike), the lag is caught up
-gradually over the following cmds with at most a doubled
-step (2*step), never with one huge pmove step. A large
-backward jump means a new level/connection: resync to the
-estimate.
-=================
-*/
-static int CL_NextCmdServerTime( int step, int now ) {
-	int	target = CL_ServerTimeEstimateAt( now );
-	int	delta = step;
-
-	if ( !lastCmdServerTime || target < lastCmdServerTime - 1000 ) {
-		lastCmdServerTime = target;
-		return target;
-	}
-	if ( target > lastCmdServerTime + step ) {
-		int lag = target - ( lastCmdServerTime + step );
-		delta += lag < step ? lag : step;
-	}
-	lastCmdServerTime += delta;
-	return lastCmdServerTime;
+	t->snapNum = cl.snap.messageNum;
+	t->snapFlags = cl.snap.snapFlags;
+	t->snapTime = cl.snap.serverTime;
+	t->haveSnapshot = qtrue;
 }
 
 
@@ -860,43 +792,46 @@ static int CL_NextCmdServerTime( int step, int now ) {
 =================
 CL_PacketDue
 
-Decides, per emitted cmd step, whether a network packet should
-be sent now. Packet cadence is tied to the fixed cmd timestep
-(cl_cmdMsec) instead of the render framerate: packetAcc accrues
-step*cl_maxpackets per step and a packet is due every 1000 units,
-giving exactly cl_maxpackets packets per second on average
-(fractional, no integer-msec rounding). Loopback/LAN still send
-every step, downloads are still gated to at most one packet
-per 50ms of cmd time.
+Accumulate fractional packets per simulated step. A full packet of fresh
+commands takes precedence over rate limiting; duplicates use spare room.
 =================
 */
-static qboolean CL_PacketDue( int step ) {
-	// don't send anything if playing back a demo
+static qboolean CL_PacketDue( qboolean last ) {
+	clCmdTiming_t *t = &cl.cmdTiming;
+	int previous, increment;
+	qboolean full;
+
 	if ( clc.demoplaying || cls.state == CA_CINEMATIC ) {
 		return qfalse;
 	}
 
-	// if we are downloading, we send no less than 50ms (of cmd time) between packets
-	if ( *clc.downloadTempName && cmdTime - lastPacketCmdTime < 50 ) {
-		return qfalse;
+	previous = (clc.netchan.outgoingSequence - 1) & PACKET_MASK;
+	full = (unsigned)cl.cmdNumber - cl.outPackets[previous].p_cmdNumber >= MAX_PACKET_USERCMDS;
+	if ( *clc.downloadTempName && t->time - t->lastPacketTime < 50 ) {
+		return full;
 	}
 
-	// send every step for loopbacks
-	if ( clc.netchan.remoteAddress.type == NA_LOOPBACK ) {
+	// Deliver the latest input immediately, but pack catch-up windows
+	// together rather than overflowing the loopback packet queue.
+	if ( clc.netchan.remoteAddress.type == NA_LOOPBACK ||
+		( cl_lanForcePackets->integer && clc.netchan.isLANAddress ) ) {
+		return full || last;
+	}
+
+	increment = t->step * cl_maxpackets->integer;
+	if ( increment >= 1000 ) {
+		t->packetAcc = 0;	// at most one packet per step; never bank excess
 		return qtrue;
 	}
-
-	// send every step for LAN
-	if ( cl_lanForcePackets->integer && clc.netchan.isLANAddress ) {
+	t->packetAcc += increment;
+	if ( t->packetAcc >= 1000 ) {
+		t->packetAcc -= 1000;
 		return qtrue;
 	}
-
-	packetAcc += step * cl_maxpackets->integer;
-	if ( packetAcc < 1000 ) {
-		return qfalse;
+	if ( full ) {
+		t->packetAcc = 0;
 	}
-	packetAcc -= 1000;
-	return qtrue;
+	return full;
 }
 
 
@@ -904,75 +839,101 @@ static qboolean CL_PacketDue( int step ) {
 =================
 CL_CreateNewCommandsAt
 
-Generate usercmds for all complete fixed-size time windows
-that have elapsed since the last call, regardless of how many
-frames were rendered in between, and send a network packet
-whenever CL_PacketDue() fires for a step. This decouples input
-sampling, movement physics and packet sending from the render
-framerate: at 1000fps most calls emit no cmd, at 10fps several
-cmds (and due packets) are emitted at once, but every cmd
-always covers exactly cl_cmdMsec of game time.
-
-"now" is in the com_frameTime domain; CL_Frame passes
-com_frameTime, the Com_Frame wait-loop pump passes the current
-event time so network traffic is not quantized by renders.
+Generate only complete windows. The clock offset is selected once per
+batch; each command is stamped at its own window end, not the pump time.
 =================
 */
-static void CL_CreateNewCommandsAt( int now ) {
-	int	step, count;
+static void CL_CreateNewCommandsAt( unsigned now ) {
+	clCmdTiming_t *t = &cl.cmdTiming;
+	unsigned offset;
+	int i, count, limit, dropped = 0;
+	int minDelta = 0, maxDelta = 0;
 
-	// no need to create usercmds until we have a gamestate;
-	// drop elapsed time and pending input while disconnected,
-	// so reconnecting does not produce a burst of stale cmds
-	if ( cls.state < CA_PRIMED ) {
-		cmdTime = now;
-		lastCmdServerTime = 0;
-		stampServerDelta = 0;
-		stampDeltaSnapNum = 0;
-		stampDeltaValid = qfalse;
-		lastMouseTime = now;
-		packetAcc = 0;
-		lastPacketCmdTime = 0;
-		CL_ClearAllKeyIntervals();
+	if ( !t->running || (int)(now - t->lastNow) < 0 || (int)(now - t->time) < 0 ) {
+		// Freeze command time through a pause or a local clock reset.
+		// Never extrapolate the old snapshot over the missing interval.
+		if ( t->running || cl.cmdNumber ) {
+			CL_DiscardPendingInput( now );
+		}
+		t->time = t->lastPacketTime = cl.mouse.lastTime = now;
+		t->packetAcc = 0;
+		if ( t->haveStamp ) {
+			t->serverDelta = t->lastStamp - now;
+		} else {
+			t->haveSnapshot = qfalse;
+			t->serverDelta = cl.serverTime - now;
+		}
+		t->running = qtrue;
+	}
+	t->lastNow = now;
+	t->step = CL_CmdMsec();
+	count = (now - t->time) / t->step;
+	limit = CL_CMD_MAX_CATCHUP_MSEC / t->step;
+	if ( count > limit ) {
+		// Discard the oldest whole windows, preserving the sub-step remainder.
+		dropped = (count - limit) * t->step;
+		count = limit;	// at most 200 commands even at the minimum step
+	}
+
+	CL_UpdateCmdClock( now, dropped );
+	if ( !count ) {
 		return;
 	}
 
-	step = CL_CmdMsec();
+	offset = t->serverDelta;
+	if ( t->haveStamp ) {
+		unsigned fixed = t->lastStamp - t->time;
+		int drift = (int)(offset - fixed);
 
-	if ( !cmdTime ) {
-		cmdTime = now;
-		lastMouseTime = now;
-	}
-
-	// cap catch-up after hitches/pauses: simulate at most
-	// CL_CMD_MAX_CATCHUP_MSEC of backlog, drop the rest
-	if ( now - cmdTime > CL_CMD_MAX_CATCHUP_MSEC + step ) {
-		cmdTime = now - CL_CMD_MAX_CATCHUP_MSEC;
-	}
-
-	count = 0;
-	while ( cmdTime + step <= now && count < CL_CMD_MAX_PER_FRAME ) {
-		curWindowStart = cmdTime;
-		curWindowEnd = cmdTime + step;
-		currentCmdServerTime = CL_NextCmdServerTime( step, now );
-
-		cl.cmdNumber++;
-		cl.cmds[cl.cmdNumber & CMD_MASK] = CL_CreateCmd();
-
-		cmdTime = curWindowEnd;
-		count++;
-
-		// network traffic follows the fixed cmd timestep,
-		// not the render frame that happened to emit this cmd
-		if ( CL_PacketDue( step ) ) {
-			CL_WritePacket( 0 );
-			lastPacketCmdTime = cmdTime;
+		// Snapshot jitter must not stretch individual pmove steps. Rebase
+		// only on a clock discontinuity or when skipping stale windows.
+		if ( !dropped && drift >= -CL_CMD_RESYNC_MSEC && drift <= CL_CMD_RESYNC_MSEC ) {
+			offset = fixed;
+		} else if ( drift < -dropped ) {
+			// The server may have simulated less than our catch-up budget.
+			// Keep only complete windows newer than the last generated stamp.
+			unsigned end = t->time + dropped + count * t->step;
+			int span = (int)(end + offset - t->lastStamp);
+			int keep = span > 0 ? span / t->step : 0;
+			dropped += (count - keep) * t->step;
+			count = keep;
 		}
 	}
-
-	if ( count == CL_CMD_MAX_PER_FRAME && cmdTime + step <= now ) {
-		cmdTime = now;	// drop remaining stale time
+	t->time += dropped;
+	if ( dropped > INT_MAX - t->pendingDropped ) {
+		t->pendingDropped = INT_MAX;
+	} else {
+		t->pendingDropped += dropped;
 	}
+	if ( !count ) {
+		return;
+	}
+	for ( i = 0; i < count; i++ ) {
+		unsigned stamp;
+		int delta;
+
+		t->time += t->step;
+		stamp = t->time + offset;
+		delta = (int)(stamp - t->lastStamp);
+		if ( t->haveStamp && delta > 0 ) {
+			if ( !minDelta || delta < minDelta ) {
+				minDelta = delta;
+			}
+			if ( delta > maxDelta ) {
+				maxDelta = delta;
+			}
+		}
+		t->lastStamp = stamp;
+		t->haveStamp = qtrue;
+		cl.cmdNumber = (int)((unsigned)cl.cmdNumber + 1);
+		cl.cmds[cl.cmdNumber & CL_CMD_MASK] = CL_CreateCmd();
+
+		if ( CL_PacketDue( i == count - 1 ) ) {
+			CL_WritePacket( 0 );
+		}
+	}
+	Com_RecordCmdBatch( count, t->pendingDropped, minDelta, maxDelta );
+	t->pendingDropped = 0;
 }
 
 
@@ -1091,15 +1052,12 @@ void CL_WritePacket( int repeat ) {
 		MSG_WriteString( &buf, clc.reliableCommands[ index & ( MAX_RELIABLE_COMMANDS - 1 ) ] );
 	}
 
-	// we want to send all the usercmds that were generated in the last
-	// few packet, so even if a couple packets are dropped in a row,
-	// all the cmds will make it to the server
-
+	// CL_PacketDue guarantees that all fresh commands fit. Trim only
+	// the oldest duplicates when cl_packetdup requests more history.
 	oldPacketNum = (clc.netchan.outgoingSequence - 1 - cl_packetdup->integer) & PACKET_MASK;
-	count = cl.cmdNumber - cl.outPackets[ oldPacketNum ].p_cmdNumber;
+	count = (int)((unsigned)cl.cmdNumber - cl.outPackets[oldPacketNum].p_cmdNumber);
 	if ( count > MAX_PACKET_USERCMDS ) {
 		count = MAX_PACKET_USERCMDS;
-		Com_Printf("MAX_PACKET_USERCMDS\n");
 	}
 	if ( count >= 1 ) {
 		if ( cl_showSend->integer ) {
@@ -1123,9 +1081,9 @@ void CL_WritePacket( int repeat ) {
 		// also use the last acknowledged server command in the key
 		key ^= MSG_HashKey(clc.serverCommands[ clc.serverCommandSequence & (MAX_RELIABLE_COMMANDS-1) ], 32);
 
-		// write all the commands, including the predicted command
+		// write the oldest command first
 		for ( i = 0 ; i < count ; i++ ) {
-			j = (cl.cmdNumber - count + i + 1) & CMD_MASK;
+			j = ((unsigned)cl.cmdNumber - count + i + 1) & CL_CMD_MASK;
 			cmd = &cl.cmds[j];
 			MSG_WriteDeltaUsercmdKey (&buf, key, oldcmd, cmd);
 			oldcmd = cmd;
@@ -1141,6 +1099,7 @@ void CL_WritePacket( int repeat ) {
 	cl.outPackets[ packetNum ].p_realtime = Sys_Milliseconds();
 	cl.outPackets[ packetNum ].p_serverTime = oldcmd->serverTime;
 	cl.outPackets[ packetNum ].p_cmdNumber = cl.cmdNumber;
+	cl.cmdTiming.lastPacketTime = cl.cmdTiming.time;
 	clc.lastPacketSentTime = cls.realtime;
 
 	if ( cl_showSend->integer ) {
@@ -1180,24 +1139,28 @@ are still sent at the old realtime-based retransmit cadence.
 =================
 */
 void CL_SendCmdAt( int now ) {
-	// don't send any message if not connected
 	if ( cls.state < CA_CONNECTED ) {
 		return;
 	}
 
-	// don't send commands if paused
 	if ( com_sv_running->integer && sv_paused->integer && cl_paused->integer ) {
+		cl.cmdTiming.running = qfalse;
+		CL_DiscardPendingInput( now );
 		return;
 	}
 
-	// we create commands even if a demo is playing,
-	CL_CreateNewCommandsAt( now );
-
-	// connecting handshake: no cmd steps yet, but reliable
-	// commands still need to go out periodically
-	if ( cls.state < CA_PRIMED && CL_ReadyToSendPacket() ) {
-		CL_WritePacket( 0 );
+	if ( cls.state < CA_PRIMED ) {
+		Com_Memset( &cl.cmdTiming, 0, sizeof( cl.cmdTiming ) );
+		CL_DiscardPendingInput( now );
+		// No cmd steps yet, but reliable commands still need to go out.
+		if ( CL_ReadyToSendPacket() ) {
+			CL_WritePacket( 0 );
+		}
+		return;
 	}
+
+	// Demos still create commands; CL_PacketDue suppresses transmission.
+	CL_CreateNewCommandsAt( now );
 }
 
 
@@ -1294,7 +1257,7 @@ void CL_InitInput( void ) {
 
 	cl_maxpackets = Cvar_Get ("cl_maxpackets", "125", CVAR_ARCHIVE );
 	Cvar_CheckRange( cl_maxpackets, "15", "125", CV_INTEGER );
-	Cvar_SetDescription( cl_maxpackets, "Set how many client packets are sent to the server per second. Packets are sent on the fixed cl_cmdMsec timestep, independent of the render framerate." );
+	Cvar_SetDescription( cl_maxpackets, "Target client packets per second, independent of render framerate. A full packet of new usercmds is sent early to avoid losing input." );
 	cl_packetdup = Cvar_Get( "cl_packetdup", "1", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( cl_packetdup, "0", "5", CV_INTEGER );
 	Cvar_SetDescription( cl_packetdup, "Limits the number of previous client commands added in packet, helps in packet loss mitigation, increases client command packets size a bit." );

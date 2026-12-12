@@ -51,6 +51,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../qcommon/qcommon.h"
 #include "../renderercommon/tr_public.h"
 #include "tr_common.h"
+#include "../renderercommon/tr_gpu_stats.h"
 #include "iqm.h"
 
 
@@ -1151,6 +1152,7 @@ typedef struct {
 	qboolean screenMapDone;
 	qboolean doneBloom;
 
+	gpuStats_t gpuStats;
 } backEndState_t;
 
 typedef struct drawSurfsCommand_s drawSurfsCommand_t;

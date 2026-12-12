@@ -122,6 +122,7 @@ Sys_Quit
 */
 void NORETURN Sys_Quit( void ) {
 
+	Sys_CloseSleepTimer();
 	timeEndPeriod( 1 );
 
 	SetUnhandledExceptionFilter( NULL );
