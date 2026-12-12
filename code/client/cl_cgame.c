@@ -497,13 +497,26 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		return 0;
 	case CG_MILLISECONDS:
 		return Sys_Milliseconds();
-	case CG_CVAR_REGISTER:
-		Cvar_Register( VMA(1), VMA(2), VMA(3), args[4], cgvm->privateFlag );
+	case CG_CVAR_REGISTER: {
+		int fixed, msec;
+		// The cgame reads pmove_* for local prediction. Keep the server's
+		// authoritative values in the shared cvars, but expose the client's
+		// independent cl_pmove_* step to this VM instead.
+		if ( !Q_stricmp( VMA(1), "pmove_fixed" ) || !Q_stricmp( VMA(1), "pmove_msec" ) ) {
+			CL_PmoveStep( &fixed, &msec );
+			Cvar_Register( VMA(1), VMA(2), !Q_stricmp( VMA(1), "pmove_fixed" ) ? va( "%d", fixed ) : va( "%d", msec ), args[4], cgvm->privateFlag );
+		} else {
+			Cvar_Register( VMA(1), VMA(2), VMA(3), args[4], cgvm->privateFlag );
+		}
 		return 0;
+	}
 	case CG_CVAR_UPDATE:
 		Cvar_Update( VMA(1), cgvm->privateFlag );
 		return 0;
 	case CG_CVAR_SET:
+		// Local prediction settings are owned by the user, not the VM.
+		if ( !Q_stricmp( VMA(1), "cl_pmove_fixed" ) || !Q_stricmp( VMA(1), "cl_pmove_msec" ) )
+			return 0;
 		Cvar_SetSafe( VMA(1), VMA(2) );
 		return 0;
 	case CG_CVAR_VARIABLESTRINGBUFFER:

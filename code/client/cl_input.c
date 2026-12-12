@@ -31,6 +31,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define CL_CMD_RESYNC_MSEC		200	// tolerate ordinary snapshot jitter
 
 static cvar_t	*cl_cmdMsec;
+static cvar_t	*cl_pmoveFixed, *cl_pmoveMsec;
 
 int CL_CmdMsec( void ) {
 	int	v = cl_cmdMsec ? cl_cmdMsec->integer : CL_CMD_DEFAULT_MSEC;
@@ -40,6 +41,17 @@ int CL_CmdMsec( void ) {
 	if ( v > 20 )
 		v = 20;
 	return v;
+}
+
+// Client prediction has its own step. Server pmove_* values describe the
+// authoritative simulation and must not overwrite these local settings.
+void CL_PmoveStep( int *fixed, int *msec ) {
+	*fixed = cl_pmoveFixed ? cl_pmoveFixed->integer : 1;
+	*msec = cl_pmoveMsec ? cl_pmoveMsec->integer : 8;
+	if ( *msec < 1 )
+		*msec = 1;
+	if ( *msec > 33 )
+		*msec = 33;
 }
 
 /*
@@ -1254,6 +1266,13 @@ void CL_InitInput( void ) {
 	cl_cmdMsec = Cvar_Get ("cl_cmdMsec", "4", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( cl_cmdMsec, "1", "20", CV_INTEGER );
 	Cvar_SetDescription( cl_cmdMsec, "Fixed timestep (msec) for generating usercmds and sampling keys/mouse, independent of the render framerate. Lower values give finer physics steps but more commands to send." );
+
+	cl_pmoveFixed = Cvar_Get( "cl_pmove_fixed", "1", CVAR_ARCHIVE_ND );
+	Cvar_CheckRange( cl_pmoveFixed, "0", "1", CV_INTEGER );
+	Cvar_SetDescription( cl_pmoveFixed, "Use a fixed local prediction step, independent of the render framerate and server pmove settings." );
+	cl_pmoveMsec = Cvar_Get( "cl_pmove_msec", "8", CVAR_ARCHIVE_ND );
+	Cvar_CheckRange( cl_pmoveMsec, "1", "33", CV_INTEGER );
+	Cvar_SetDescription( cl_pmoveMsec, "Local prediction step in milliseconds. The server remains authoritative and may correct mismatches." );
 
 	cl_maxpackets = Cvar_Get ("cl_maxpackets", "125", CVAR_ARCHIVE );
 	Cvar_CheckRange( cl_maxpackets, "15", "125", CV_INTEGER );

@@ -184,7 +184,9 @@ static void CL_InterpolateView( refdef_t *view ) {
 	const clCmdTiming_t *cmd = &cl.cmdTiming;
 	const playerState_t *ps = &cl.snap.ps;
 	int age = (int)((unsigned)com_frameTime - cmd->time);
-	int pmove = Cvar_VariableIntegerValue( "pmove_fixed" ) ? Cvar_VariableIntegerValue( "pmove_msec" ) : 1;
+	int pmoveFixed, pmoveMsec;
+	CL_PmoveStep( &pmoveFixed, &pmoveMsec );
+	int pmove = pmoveFixed ? pmoveMsec : 1;
 	int teleport = ps->eFlags & EF_TELEPORT_BIT;
 	int lagUs, i;
 	unsigned tick;

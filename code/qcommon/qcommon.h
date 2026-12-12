@@ -1190,6 +1190,7 @@ void CL_Shutdown( const char *finalmsg, qboolean quit );
 void CL_Frame( int msec, int realMsec );
 void CL_SendCmdAt( int now ); // fixed-step commands through now (Sys_Milliseconds domain)
 int CL_CmdMsec( void );
+void CL_PmoveStep( int *fixed, int *msec );
 int Com_PhysicsFPS( void ); // command scheduler wakeups/sec, not usercmd count
 void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta );
 qboolean CL_GameCommand( void );
