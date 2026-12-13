@@ -27,6 +27,8 @@ static qboolean	scr_initialized;		// ready to draw
 
 cvar_t		*cl_timegraph;
 static cvar_t		*cl_debuggraph;
+static cvar_t		*cg_drawBackendFPS;
+static cvar_t		*cg_backendFPSPos;
 static cvar_t		*cl_graphheight;
 static cvar_t		*cl_graphscale;
 static cvar_t		*cl_graphshift;
@@ -385,6 +387,74 @@ static void SCR_DrawDemoRecording( void ) {
 }
 
 
+/*
+=================
+SCR_ParseBackendFPSPos
+
+cg_backendFPSPos holds "x y" (comma also accepted) in 640x480 virtual
+coordinates; empty or invalid means the cg_drawFPS position.
+=================
+*/
+static qboolean SCR_ParseBackendFPSPos( int *x, int *y ) {
+	const char	*s = cg_backendFPSPos->string;
+	char		*end;
+	long		v;
+
+	if ( !s || !*s ) {
+		return qfalse;
+	}
+	v = strtol( s, &end, 10 );
+	if ( end == s ) {
+		return qfalse;
+	}
+	*x = (int)v;
+	s = end;
+	while ( *s == ' ' || *s == '\t' || *s == ',' ) {
+		s++;
+	}
+	v = strtol( s, &end, 10 );
+	if ( end == s ) {
+		return qfalse;
+	}
+	*y = (int)v;
+	return qtrue;
+}
+
+
+/*
+=================
+SCR_DrawBackendFPS
+
+Like cg_drawFPS, but two lines: backend FPS on top, physics FPS below.
+=================
+*/
+static void SCR_DrawBackendFPS( void ) {
+	char		backend[32], physics[32];
+	int			backendFps, physicsFps;
+	int			x, y;
+	const float	*color;
+
+	if ( !cg_drawBackendFPS->integer ) {
+		return;
+	}
+
+	Com_GetFrameRates( &backendFps, &physicsFps );
+	Com_sprintf( backend, sizeof( backend ), "%i fps", backendFps );
+	Com_sprintf( physics, sizeof( physics ), "%i fps", physicsFps );
+
+	color = g_color_table[ ColorIndex( COLOR_WHITE ) ];
+
+	if ( SCR_ParseBackendFPSPos( &x, &y ) ) {
+		SCR_DrawStringExt( x, y, BIGCHAR_WIDTH, backend, color, qtrue, qfalse );
+		SCR_DrawStringExt( x, y + BIGCHAR_HEIGHT, BIGCHAR_WIDTH, physics, color, qtrue, qfalse );
+	} else {
+		// cg_drawFPS position: top right, right-aligned
+		SCR_DrawStringExt( 640 - SCR_GetBigStringWidth( backend ) - 16, 16, BIGCHAR_WIDTH, backend, color, qtrue, qfalse );
+		SCR_DrawStringExt( 640 - SCR_GetBigStringWidth( physics ) - 16, 16 + BIGCHAR_HEIGHT, BIGCHAR_WIDTH, physics, color, qtrue, qfalse );
+	}
+}
+
+
 #ifdef USE_VOIP
 /*
 =================
@@ -490,6 +560,13 @@ SCR_Init
 ==================
 */
 void SCR_Init( void ) {
+	cg_drawBackendFPS = Cvar_Get( "cg_drawBackendFPS", "0", CVAR_ARCHIVE );
+	Cvar_CheckRange( cg_drawBackendFPS, "0", "1", CV_INTEGER );
+	Cvar_SetDescription( cg_drawBackendFPS, "Draw backend and physics FPS counters (two lines, like cg_drawFPS)." );
+
+	cg_backendFPSPos = Cvar_Get( "cg_backendFPSPos", "", CVAR_ARCHIVE );
+	Cvar_SetDescription( cg_backendFPSPos, "Position \"x y\" (640x480 virtual coordinates) of the backend/physics FPS counter. Empty uses the cg_drawFPS position (top right)." );
+
 	cl_timegraph = Cvar_Get ("timegraph", "0", CVAR_CHEAT);
 	cl_debuggraph = Cvar_Get ("debuggraph", "0", CVAR_CHEAT);
 	cl_graphheight = Cvar_Get ("graphheight", "32", CVAR_CHEAT);
@@ -578,6 +655,7 @@ static void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
 			// always supply STEREO_CENTER as vieworg offset is now done by the engine.
 			CL_CGameRendering( stereoFrame );
 			SCR_DrawDemoRecording();
+			SCR_DrawBackendFPS();
 #ifdef USE_VOIP
 			SCR_DrawVoipMeter();
 #endif

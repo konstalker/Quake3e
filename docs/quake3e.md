@@ -59,6 +59,8 @@ It is based on ioquake3-r1160 (latest non-SDL revision) with upstream patches an
 <li><a href="#arr"><b>\r_renderWidth</b> &amp; <b>\r_renderHeight</b></a> - arbitrary resolution rendering, requires <b><a href="#r_fbo">\r_fbo 1</a></b></li>
 <li><b>\cl_conColor [RRR GGG BBB AAA]</b> - custom console color, <u>non-archived, use <b>\seta</b> command to set archive flag and store in config</u></li>
 <li><b>\cl_cmdFPS</b> (50–1000, default 500) - client scheduler frequency, independent of render FPS and server tick rate.</li>
+<li><b>\cg_drawBackendFPS</b> <font color=silver><b>0</b>|1</font> - draw backend and physics FPS counters (two lines like cg_drawFPS: backend on top, physics below).</li>
+<li><b>\cg_backendFPSPos</b> <font color=silver>"x y"</font> - position (640x480 virtual coordinates) of the backend/physics FPS counter. Empty (default) uses the cg_drawFPS position (top right).</li>
 <li><b>\pmove_FPS</b> (default 125) - movement command rate for both prediction and the server. Use 0 for cl_cmdFPS, or 30–1000 capped at cl_cmdFPS. At 500/250 one movement command covers two scheduler iterations. Input events accumulate between commands. This does not override server or mod movement rules.</li>
 <li><b>\cl_interpolation</b> (default 1) - smooth first-person translation, attached models, and identifiable scene entities with one switch. Leaves aim angles, user commands, and snapshots unchanged. Ambiguous submissions and effects without an identity retain the mod's original rendering.</li>
 <li><b>\cl_autoNudge</b> <font color=silver>[<b>0</b>..1]</font> - automatic time nudge that uses your average ping as the time nudge, values:<br>

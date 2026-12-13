@@ -4653,6 +4653,69 @@ void Com_FrameInit( void )
 }
 
 
+// Cumulative frame counters behind the cg_drawBackendFPS overlay. Backend
+// frames are counted by the renderer after swap/present (Com_BackendFrame,
+// via the refimport table), physics frames once per Com_PhysicsStep
+// iteration. Writers may run on other threads, hence the atomic increments;
+// the snapshot ring is only touched by the render thread calling
+// Com_GetFrameRates, which derives a sliding-window rate from the deltas.
+static unsigned int com_backendFrames, com_physicsFrames;
+
+void Com_BackendFrame( void ) {
+	FAIR_FETCH_ADD( &com_backendFrames, 1 );
+}
+
+#define COM_FPS_WINDOW_MS	1000
+#define COM_FPS_SNAPSHOTS	2048
+
+typedef struct {
+	int				time;
+	unsigned int	backend, physics;
+} fpsSnapshot_t;
+
+static fpsSnapshot_t	com_fpsSnapshots[COM_FPS_SNAPSHOTS];
+static int				com_fpsSnapshotHead;	// next write index
+static int				com_fpsSnapshotCount;
+
+void Com_GetFrameRates( int *backendFps, int *physicsFps ) {
+	int now = Sys_Milliseconds();
+	unsigned int backend = FAIR_LOAD( &com_backendFrames );
+	unsigned int physics = FAIR_LOAD( &com_physicsFrames );
+	fpsSnapshot_t *snap;
+	int i, oldest, chosen, windowMs;
+
+	snap = &com_fpsSnapshots[com_fpsSnapshotHead];
+	snap->time = now;
+	snap->backend = backend;
+	snap->physics = physics;
+	com_fpsSnapshotHead = (com_fpsSnapshotHead + 1) % COM_FPS_SNAPSHOTS;
+	if ( com_fpsSnapshotCount < COM_FPS_SNAPSHOTS )
+		com_fpsSnapshotCount++;
+
+	*backendFps = 0;
+	*physicsFps = 0;
+	if ( com_fpsSnapshotCount < 2 )
+		return;
+
+	oldest = (com_fpsSnapshotHead - com_fpsSnapshotCount + COM_FPS_SNAPSHOTS) % COM_FPS_SNAPSHOTS;
+	// newest snapshot at or before the window cutoff, else the oldest one
+	// (window not full yet; the rate below is scaled by the elapsed time)
+	chosen = oldest;
+	for ( i = 0; i < com_fpsSnapshotCount; i++ ) {
+		fpsSnapshot_t *s = &com_fpsSnapshots[(oldest + i) % COM_FPS_SNAPSHOTS];
+		if ( s->time > now - COM_FPS_WINDOW_MS )
+			break;
+		chosen = (oldest + i) % COM_FPS_SNAPSHOTS;
+	}
+	snap = &com_fpsSnapshots[chosen];
+	windowMs = now - snap->time;
+	if ( windowMs < 100 )
+		return; // too early to extrapolate a rate
+
+	*backendFps = (int)( (uint64_t)(backend - snap->backend) * 1000 / windowMs );
+	*physicsFps = (int)( (uint64_t)(physics - snap->physics) * 1000 / windowMs );
+}
+
 
 #ifndef DEDICATED
 #include "frame_pacing.h"
@@ -4766,6 +4829,7 @@ static int64_t Com_PhysicsStep( void ) {
 		return 0;
 	}
 	com_measureLocks = com_frameStats->integer != 0;
+	FAIR_FETCH_ADD( &com_physicsFrames, 1 );
 	start = now = Sys_Microseconds(); // timestamp after any contention
 	physics.background = gw_minimized;
 

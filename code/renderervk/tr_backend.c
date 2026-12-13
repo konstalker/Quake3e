@@ -1765,6 +1765,7 @@ static const void *RB_SwapBuffers( const void *data ) {
 	vk_present_frame();
 #else
 	ri.GLimp_EndFrame();
+	ri.Com_BackendFrame();
 #endif
 
 	backEnd.projection2D = qfalse;
