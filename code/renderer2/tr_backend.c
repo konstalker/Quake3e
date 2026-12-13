@@ -1407,7 +1407,6 @@ static const void	*RB_SwapBuffers( const void *data ) {
 //	GLimp_LogComment( "***************** RB_SwapBuffers *****************\n\n\n" );
 
 	RB_GLEndFrame( &backEnd.gpuStats );
-	ri.Com_BackendFrame();
 
 	backEnd.framePostProcessed = qfalse;
 	backEnd.projection2D = qfalse;

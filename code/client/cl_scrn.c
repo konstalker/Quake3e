@@ -425,12 +425,12 @@ static qboolean SCR_ParseBackendFPSPos( int *x, int *y ) {
 =================
 SCR_DrawBackendFPS
 
-Like cg_drawFPS, but two lines: backend FPS on top, physics FPS below.
+Movement steps per second on top, command scheduler iterations per second below.
 =================
 */
 static void SCR_DrawBackendFPS( void ) {
-	char		backend[32], physics[32];
-	int			backendFps, physicsFps;
+	char		backend[32], movement[32];
+	int			backendFps, movementFps;
 	int			x, y;
 	const float	*color;
 
@@ -438,19 +438,19 @@ static void SCR_DrawBackendFPS( void ) {
 		return;
 	}
 
-	Com_GetFrameRates( &backendFps, &physicsFps );
+	Com_GetFrameRates( &backendFps, &movementFps );
 	Com_sprintf( backend, sizeof( backend ), "%i fps", backendFps );
-	Com_sprintf( physics, sizeof( physics ), "%i fps", physicsFps );
+	Com_sprintf( movement, sizeof( movement ), "%i fps", movementFps );
 
 	color = g_color_table[ ColorIndex( COLOR_WHITE ) ];
 
 	if ( SCR_ParseBackendFPSPos( &x, &y ) ) {
-		SCR_DrawStringExt( x, y, BIGCHAR_WIDTH, backend, color, qtrue, qfalse );
-		SCR_DrawStringExt( x, y + BIGCHAR_HEIGHT, BIGCHAR_WIDTH, physics, color, qtrue, qfalse );
+		SCR_DrawStringExt( x, y, BIGCHAR_WIDTH, movement, color, qtrue, qfalse );
+		SCR_DrawStringExt( x, y + BIGCHAR_HEIGHT, BIGCHAR_WIDTH, backend, color, qtrue, qfalse );
 	} else {
 		// cg_drawFPS position: top right, right-aligned
-		SCR_DrawStringExt( 640 - SCR_GetBigStringWidth( backend ) - 16, 16, BIGCHAR_WIDTH, backend, color, qtrue, qfalse );
-		SCR_DrawStringExt( 640 - SCR_GetBigStringWidth( physics ) - 16, 16 + BIGCHAR_HEIGHT, BIGCHAR_WIDTH, physics, color, qtrue, qfalse );
+		SCR_DrawStringExt( 640 - SCR_GetBigStringWidth( movement ) - 16, 16, BIGCHAR_WIDTH, movement, color, qtrue, qfalse );
+		SCR_DrawStringExt( 640 - SCR_GetBigStringWidth( backend ) - 16, 16 + BIGCHAR_HEIGHT, BIGCHAR_WIDTH, backend, color, qtrue, qfalse );
 	}
 }
 
@@ -562,10 +562,10 @@ SCR_Init
 void SCR_Init( void ) {
 	cg_drawBackendFPS = Cvar_Get( "cg_drawBackendFPS", "0", CVAR_ARCHIVE );
 	Cvar_CheckRange( cg_drawBackendFPS, "0", "1", CV_INTEGER );
-	Cvar_SetDescription( cg_drawBackendFPS, "Draw backend and physics FPS counters (two lines, like cg_drawFPS)." );
+	Cvar_SetDescription( cg_drawBackendFPS, "Draw generated movement steps per second (top) and cl_cmdFPS scheduler iterations per second (bottom)." );
 
 	cg_backendFPSPos = Cvar_Get( "cg_backendFPSPos", "", CVAR_ARCHIVE );
-	Cvar_SetDescription( cg_backendFPSPos, "Position \"x y\" (640x480 virtual coordinates) of the backend/physics FPS counter. Empty uses the cg_drawFPS position (top right)." );
+	Cvar_SetDescription( cg_backendFPSPos, "Position \"x y\" (640x480 virtual coordinates) of the backend/movement FPS counter. Empty uses the cg_drawFPS position (top right)." );
 
 	cl_timegraph = Cvar_Get ("timegraph", "0", CVAR_CHEAT);
 	cl_debuggraph = Cvar_Get ("debuggraph", "0", CVAR_CHEAT);

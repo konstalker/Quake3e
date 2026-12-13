@@ -4653,47 +4653,39 @@ void Com_FrameInit( void )
 }
 
 
-// Cumulative frame counters behind the cg_drawBackendFPS overlay. Backend
-// frames are counted by the renderer after swap/present (Com_BackendFrame,
-// via the refimport table), physics frames once per Com_PhysicsStep
-// iteration. Writers may run on other threads, hence the atomic increments;
-// the snapshot ring is only touched by the render thread calling
-// Com_GetFrameRates, which derives a sliding-window rate from the deltas.
-static unsigned int com_backendFrames, com_physicsFrames;
-
-void Com_BackendFrame( void ) {
-	FAIR_FETCH_ADD( &com_backendFrames, 1 );
-}
+// The render thread samples the scheduler's completed command passes and
+// generated movement steps independently.
+static unsigned int com_backendIterations, com_movementSteps;
 
 #define COM_FPS_WINDOW_MS	1000
 #define COM_FPS_SNAPSHOTS	2048
 
 typedef struct {
 	int				time;
-	unsigned int	backend, physics;
+	unsigned int	backend, movement;
 } fpsSnapshot_t;
 
 static fpsSnapshot_t	com_fpsSnapshots[COM_FPS_SNAPSHOTS];
 static int				com_fpsSnapshotHead;	// next write index
 static int				com_fpsSnapshotCount;
 
-void Com_GetFrameRates( int *backendFps, int *physicsFps ) {
+void Com_GetFrameRates( int *backendFps, int *movementFps ) {
 	int now = Sys_Milliseconds();
-	unsigned int backend = FAIR_LOAD( &com_backendFrames );
-	unsigned int physics = FAIR_LOAD( &com_physicsFrames );
+	unsigned int backend = FAIR_LOAD( &com_backendIterations );
+	unsigned int movement = FAIR_LOAD( &com_movementSteps );
 	fpsSnapshot_t *snap;
 	int i, oldest, chosen, windowMs;
 
 	snap = &com_fpsSnapshots[com_fpsSnapshotHead];
 	snap->time = now;
 	snap->backend = backend;
-	snap->physics = physics;
+	snap->movement = movement;
 	com_fpsSnapshotHead = (com_fpsSnapshotHead + 1) % COM_FPS_SNAPSHOTS;
 	if ( com_fpsSnapshotCount < COM_FPS_SNAPSHOTS )
 		com_fpsSnapshotCount++;
 
 	*backendFps = 0;
-	*physicsFps = 0;
+	*movementFps = 0;
 	if ( com_fpsSnapshotCount < 2 )
 		return;
 
@@ -4713,7 +4705,7 @@ void Com_GetFrameRates( int *backendFps, int *physicsFps ) {
 		return; // too early to extrapolate a rate
 
 	*backendFps = (int)( (uint64_t)(backend - snap->backend) * 1000 / windowMs );
-	*physicsFps = (int)( (uint64_t)(physics - snap->physics) * 1000 / windowMs );
+	*movementFps = (int)( (uint64_t)(movement - snap->movement) * 1000 / windowMs );
 }
 
 
@@ -4752,6 +4744,7 @@ static double Com_Mean( const timing_t *s ) {
 }
 
 void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta ) {
+	FAIR_FETCH_ADD( &com_movementSteps, (unsigned int)count );
 	if ( !com_measureLocks )
 		return;
 	simStats.cmds += count;
@@ -4829,7 +4822,6 @@ static int64_t Com_PhysicsStep( void ) {
 		return 0;
 	}
 	com_measureLocks = com_frameStats->integer != 0;
-	FAIR_FETCH_ADD( &com_physicsFrames, 1 );
 	start = now = Sys_Microseconds(); // timestamp after any contention
 	physics.background = gw_minimized;
 
@@ -4849,6 +4841,7 @@ static int64_t Com_PhysicsStep( void ) {
 			CL_SendCmdAt( Sys_Milliseconds() );
 		}
 		Frame_Advance( &physics.commands, Sys_Microseconds() );
+		FAIR_FETCH_ADD( &com_backendIterations, 1 );
 	}
 
 	if ( !com_sv_running->integer ) {

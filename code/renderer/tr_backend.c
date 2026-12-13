@@ -1567,7 +1567,6 @@ static const void *RB_SwapBuffers( const void *data ) {
 	}
 
 	RB_GLEndFrame( &backEnd.gpuStats );
-	ri.Com_BackendFrame();
 
 #ifdef USE_FBO
 	FBO_BindMain();
