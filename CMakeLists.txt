@@ -117,6 +117,41 @@ ELSE()
 	ADD_LIBRARY(client OBJECT ${CLIENT_SRCS} ${CLIENT_ASM_SRCS} ${JPEG_SRCS})
 ENDIF()
 
+# Windows: link the bundled static libcurl and compile the vendored zlib
+# (code/libz) into the client. Never link the toolchain zlib dynamically:
+# without a static libz.a the exe would import zlib1.dll, which is not
+# shipped, and fail to start on a clean Windows. The MSVC libcurl_a.lib
+# was built without zlib, so the extra zlib objects are simply unused there.
+IF(WIN32 AND USE_CURL)
+	TARGET_COMPILE_DEFINITIONS(client PRIVATE CURL_STATICLIB)
+	TARGET_SOURCES(client PRIVATE
+		code/libz/adler32.c
+		code/libz/compress.c
+		code/libz/crc32.c
+		code/libz/deflate.c
+		code/libz/infback.c
+		code/libz/inffast.c
+		code/libz/inflate.c
+		code/libz/inftrees.c
+		code/libz/trees.c
+		code/libz/uncompr.c
+		code/libz/zutil.c)
+	TARGET_INCLUDE_DIRECTORIES(client PRIVATE code/libcurl/windows/include)
+	IF(MSVC)
+		IF(CMAKE_SIZEOF_VOID_P EQUAL 8)
+			TARGET_LINK_LIBRARIES(client ${CMAKE_CURRENT_SOURCE_DIR}/code/libcurl/windows/vs2017/lib64/libcurl_a.lib crypt32)
+		ELSE()
+			TARGET_LINK_LIBRARIES(client ${CMAKE_CURRENT_SOURCE_DIR}/code/libcurl/windows/vs2017/lib32/libcurl_a.lib crypt32)
+		ENDIF()
+	ELSE()
+		IF(CMAKE_SIZEOF_VOID_P EQUAL 8)
+			TARGET_LINK_LIBRARIES(client ${CMAKE_CURRENT_SOURCE_DIR}/code/libcurl/windows/mingw/lib64/libcurl.a crypt32)
+		ELSE()
+			TARGET_LINK_LIBRARIES(client ${CMAKE_CURRENT_SOURCE_DIR}/code/libcurl/windows/mingw/lib32/libcurl.a crypt32)
+		ENDIF()
+	ENDIF()
+ENDIF()
+
 # renderers
 AUX_SOURCE_DIRECTORY(code/renderercommon RENDERER_COMMON_SRCS)
 AUX_SOURCE_DIRECTORY(code/renderer RENDERER_GL_SRCS)
@@ -254,13 +289,17 @@ TARGET_LINK_LIBRARIES(${DNAME}${BINEXT} qcommon_ded botlib)
 #TARGET_LINK_OPTIONS(${DNAME} PRIVATE -fno-pie) # v3.13+
 
 IF(WIN32)
+	# win_resource.rc references code/win32/qe3.ico and code/win32/q3.manifest
+	# relative to the source root (Makefile builds there); make windres find
+	# them when compiling from the CMake build directory.
+	SET(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I${CMAKE_CURRENT_SOURCE_DIR}")
 	IF(DUAL_CLIENTS)
-		TARGET_LINK_LIBRARIES(${CNAME}-opengl${BINEXT} winmm comctl32 ws2_32)
-		TARGET_LINK_LIBRARIES(${CNAME}-vulkan${BINEXT} winmm comctl32 ws2_32)
+		TARGET_LINK_LIBRARIES(${CNAME}-opengl${BINEXT} winmm comctl32 ws2_32 iphlpapi)
+		TARGET_LINK_LIBRARIES(${CNAME}-vulkan${BINEXT} winmm comctl32 ws2_32 iphlpapi)
 	ELSE()
-		TARGET_LINK_LIBRARIES(${CNAME}${BINEXT} winmm comctl32 ws2_32)
+		TARGET_LINK_LIBRARIES(${CNAME}${BINEXT} winmm comctl32 ws2_32 iphlpapi)
 	ENDIF()
-	TARGET_LINK_LIBRARIES(${DNAME}${BINEXT} winmm comctl32 ws2_32)
+	TARGET_LINK_LIBRARIES(${DNAME}${BINEXT} winmm comctl32 ws2_32 iphlpapi)
 ELSE()
 	IF(DUAL_CLIENTS)
 		TARGET_LINK_LIBRARIES(${CNAME}-opengl${BINEXT} m ${CMAKE_DL_LIBS})

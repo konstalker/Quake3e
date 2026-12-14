@@ -180,7 +180,7 @@ check_windows_dlls() {
 	if [ -n "$bad" ]; then
 		die "Windows-бинарники импортируют несистемные DLL:$bad
     Положите DLL рядом с exe или залинкуйте библиотеку статически
-    (для zlib: -Wl,-Bstatic -lz -Wl,-Bdynamic, см. Makefile)."
+    (для zlib: исходники в code/libz уже компилируются в клиент, см. Makefile)."
 	fi
 	echo "==> Проверка DLL-импортов: только системные DLL Windows"
 }

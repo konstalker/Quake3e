@@ -69,6 +69,19 @@ jobs:
       run: |
         make ${{ matrix.rule }} -j$(nproc) ARCH=${{ matrix.arch }} COMPILE_ARCH=${{ matrix.arch }} CC=${{ matrix.cc }} DESTDIR=bin USE_SDL=0 RENDERER_DEFAULT=both
 
+    - name: Check DLL imports
+      run: |
+        fail=0
+        for exe in bin/*.exe; do
+          echo "== $exe"
+          objdump -p "$exe" | grep -i "DLL Name" || true
+          if objdump -p "$exe" | grep -qi "zlib1.dll"; then
+            echo "::error::$exe imports zlib1.dll (bundled zlib from code/libz must be linked statically)"
+            fail=1
+          fi
+        done
+        exit $fail
+
     - uses: actions/upload-artifact@v7
       if: matrix.cc == 'gcc' && matrix.btype == 'Release'
       with:

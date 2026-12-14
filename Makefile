@@ -236,6 +236,7 @@ UDIR=$(MOUNT_DIR)/unix
 W32DIR=$(MOUNT_DIR)/win32
 BLIBDIR=$(MOUNT_DIR)/botlib
 JPDIR=$(MOUNT_DIR)/libjpeg
+ZDIR=$(MOUNT_DIR)/libz
 OGGDIR=$(MOUNT_DIR)/libogg
 VORBISDIR=$(MOUNT_DIR)/libvorbis
 
@@ -493,16 +494,14 @@ ifdef MINGW
     else
       CLIENT_LDFLAGS += -L$(MOUNT_DIR)/libcurl/windows/mingw/lib64
     endif
-    # Bundled static libcurl needs zlib symbols (inflate/deflate). Plain -lz
-    # picks libz.dll.a and adds a zlib1.dll import, which is not shipped and
-    # makes the exe fail to start on a clean Windows (loader error before
-    # main). Link zlib statically when a static libz.a is available.
-    MINGW_STATIC_ZLIB := $(shell $(CC) -print-file-name=libz.a 2>/dev/null)
-    ifneq ($(filter-out libz.a,$(MINGW_STATIC_ZLIB)),)
-      CLIENT_LDFLAGS += -lcurl -Wl,-Bstatic -lz -Wl,-Bdynamic -lcrypt32
-    else
-      CLIENT_LDFLAGS += -lcurl -lz -lcrypt32
-    endif
+    # Bundled static libcurl needs zlib symbols (inflate/deflate). Do NOT
+    # link the toolchain zlib with -lz: toolchains without a static libz.a
+    # (e.g. the old MSYS2/MSYS32 CI toolchains) then silently fall back to
+    # libz.dll.a, the exe imports zlib1.dll, and a clean Windows without
+    # MSYS2 fails to start (loader error before main). Instead compile the
+    # vendored zlib sources in code/libz statically into the client
+    # (see ZOBJ below), so no zlib1.dll is ever needed or shipped.
+    CLIENT_LDFLAGS += -lcurl -lcrypt32
   endif
 
   ifeq ($(USE_OGG_VORBIS),1)
@@ -846,6 +845,7 @@ makedirs:
 	@if [ ! -d $(B) ];then $(MKDIR) $(B);fi
 	@if [ ! -d $(B)/client ];then $(MKDIR) $(B)/client/qvm;fi
 	@if [ ! -d $(B)/client/jpeg ];then $(MKDIR) $(B)/client/jpeg;fi
+	@if [ ! -d $(B)/client/zlib ];then $(MKDIR) $(B)/client/zlib;fi
 ifeq ($(USE_SYSTEM_OGG),0)
 	@if [ ! -d $(B)/client/ogg ];then $(MKDIR) $(B)/client/ogg;fi
 endif
@@ -1068,6 +1068,22 @@ JPGOBJ = \
   $(B)/client/jpeg/jquant2.o \
   $(B)/client/jpeg/jutils.o
 
+# Vendored zlib 1.3.1 (code/libz, see LICENSE there), compiled into the
+# client on MinGW to satisfy the bundled static libcurl without depending
+# on a toolchain libz.a / zlib1.dll. Mirrors the bundled libjpeg approach.
+ZOBJ = \
+  $(B)/client/zlib/adler32.o \
+  $(B)/client/zlib/compress.o \
+  $(B)/client/zlib/crc32.o \
+  $(B)/client/zlib/deflate.o \
+  $(B)/client/zlib/infback.o \
+  $(B)/client/zlib/inffast.o \
+  $(B)/client/zlib/inflate.o \
+  $(B)/client/zlib/inftrees.o \
+  $(B)/client/zlib/trees.o \
+  $(B)/client/zlib/uncompr.o \
+  $(B)/client/zlib/zutil.o
+
 ifeq ($(USE_OGG_VORBIS),1)
 ifeq ($(USE_SYSTEM_OGG),0)
 OGGOBJ = \
@@ -1255,6 +1271,11 @@ endif
 
 ifeq ($(USE_CURL),1)
   Q3OBJ += $(B)/client/cl_curl.o
+ifdef MINGW
+  ifeq ($(USE_CURL_DLOPEN),0)
+    Q3OBJ += $(ZOBJ)
+  endif
+endif
 endif
 
 ifdef MINGW
@@ -1492,6 +1513,9 @@ $(B)/client/%.o: $(BLIBDIR)/%.c
 	$(DO_BOT_CC)
 
 $(B)/client/jpeg/%.o: $(JPDIR)/%.c
+	$(DO_CC)
+
+$(B)/client/zlib/%.o: $(ZDIR)/%.c
 	$(DO_CC)
 
 $(B)/client/ogg/%.o: $(OGGDIR)/src/%.c
