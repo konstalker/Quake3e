@@ -34,7 +34,7 @@ static void CL_MotionOffset( clMotion_t *m, unsigned time, const vec3_t origin, 
 		m->time = time;
 		m->valid = qtrue;
 	}
-	if ( !m->span || lagUs <= 0 )
+	if ( !m->span || !lagUs )
 		return;
 	// Non-divisible command and pmove periods (e.g. 3 and 8 ms) can
 	// put the render target just before the penultimate sample.
@@ -193,7 +193,10 @@ static void CL_InterpolateView( refdef_t *view ) {
 		return;
 	}
 
-	lagUs = (delay - age) * 1000 - com_frameFractionUs;
+	// Command timestamps truncate the worker's sub-ms phase. Just before
+	// the next tick, clamping to the last origin would briefly stop the
+	// camera. Continue its last displacement for at most that missing ms.
+	lagUs = MAX( -1000, (delay - age) * 1000 - com_frameFractionUs );
 	CL_MotionOffset( &renderMotion.view, cmd->lastStamp, view->vieworg, lagUs, offset );
 	VectorAdd( view->vieworg, offset, view->vieworg );
 	for ( i = 0; i < renderMotion.count; i++ ) {

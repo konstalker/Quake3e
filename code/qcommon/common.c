@@ -4653,64 +4653,61 @@ void Com_FrameInit( void )
 }
 
 
-// The render thread samples the scheduler's completed command passes and
-// generated movement steps independently.
-static unsigned int com_backendIterations, com_movementSteps;
+#ifndef DEDICATED
+#include "frame_pacing.h"
 
-#define COM_FPS_WINDOW_MS	1000
+// Sample completed passes under the engine lock, not when the HUD happens
+// to draw. Otherwise the changing render/command phase aliases into both rates.
+#define COM_FPS_WINDOW_US	1000000
 #define COM_FPS_SNAPSHOTS	2048
 
 typedef struct {
-	int				time;
-	unsigned int	backend, movement;
+	int64_t			time;
+	unsigned int	movement;
 } fpsSnapshot_t;
 
 static fpsSnapshot_t	com_fpsSnapshots[COM_FPS_SNAPSHOTS];
 static int				com_fpsSnapshotHead;	// next write index
 static int				com_fpsSnapshotCount;
+static unsigned int		com_movementSteps;
 
-void Com_GetFrameRates( int *backendFps, int *movementFps ) {
-	int now = Sys_Milliseconds();
-	unsigned int backend = FAIR_LOAD( &com_backendIterations );
-	unsigned int movement = FAIR_LOAD( &com_movementSteps );
-	fpsSnapshot_t *snap;
-	int i, oldest, chosen, windowMs;
-
-	snap = &com_fpsSnapshots[com_fpsSnapshotHead];
+static void Com_RecordBackendFrame( int64_t now ) {
+	fpsSnapshot_t *snap = &com_fpsSnapshots[com_fpsSnapshotHead];
 	snap->time = now;
-	snap->backend = backend;
-	snap->movement = movement;
+	snap->movement = com_movementSteps;
 	com_fpsSnapshotHead = (com_fpsSnapshotHead + 1) % COM_FPS_SNAPSHOTS;
 	if ( com_fpsSnapshotCount < COM_FPS_SNAPSHOTS )
 		com_fpsSnapshotCount++;
+}
 
-	*backendFps = 0;
-	*movementFps = 0;
+void Com_GetFrameRates( int *backendFps, int *movementFps ) {
+	const fpsSnapshot_t *last;
+	int oldest;
+	int64_t window;
+
+	*backendFps = *movementFps = 0;
 	if ( com_fpsSnapshotCount < 2 )
 		return;
 
-	oldest = (com_fpsSnapshotHead - com_fpsSnapshotCount + COM_FPS_SNAPSHOTS) % COM_FPS_SNAPSHOTS;
-	// newest snapshot at or before the window cutoff, else the oldest one
-	// (window not full yet; the rate below is scaled by the elapsed time)
-	chosen = oldest;
-	for ( i = 0; i < com_fpsSnapshotCount; i++ ) {
-		fpsSnapshot_t *s = &com_fpsSnapshots[(oldest + i) % COM_FPS_SNAPSHOTS];
-		if ( s->time > now - COM_FPS_WINDOW_MS )
+	last = &com_fpsSnapshots[(com_fpsSnapshotHead + COM_FPS_SNAPSHOTS - 1) % COM_FPS_SNAPSHOTS];
+	oldest = (com_fpsSnapshotHead + COM_FPS_SNAPSHOTS - com_fpsSnapshotCount) % COM_FPS_SNAPSHOTS;
+	window = last->time - com_fpsSnapshots[oldest].time;
+	// Keep the sample nearest one second ago, on either side of the cutoff.
+	while ( com_fpsSnapshotCount > 2 && window > COM_FPS_WINDOW_US ) {
+		int next = (oldest + 1) % COM_FPS_SNAPSHOTS;
+		int64_t shorter = last->time - com_fpsSnapshots[next].time;
+		if ( window - COM_FPS_WINDOW_US <= COM_FPS_WINDOW_US - shorter )
 			break;
-		chosen = (oldest + i) % COM_FPS_SNAPSHOTS;
+		oldest = next;
+		window = shorter;
+		com_fpsSnapshotCount--;
 	}
-	snap = &com_fpsSnapshots[chosen];
-	windowMs = now - snap->time;
-	if ( windowMs < 100 )
-		return; // too early to extrapolate a rate
+	if ( window < 100000 )
+		return;
 
-	*backendFps = (int)( (uint64_t)(backend - snap->backend) * 1000 / windowMs );
-	*movementFps = (int)( (uint64_t)(movement - snap->movement) * 1000 / windowMs );
+	*backendFps = (int)( ((com_fpsSnapshotCount - 1) * 1000000LL + window / 2) / window );
+	*movementFps = (int)( ((last->movement - com_fpsSnapshots[oldest].movement) * 1000000LL + window / 2) / window );
 }
-
-
-#ifndef DEDICATED
-#include "frame_pacing.h"
 
 // Only the main thread touches frame samples. Physics counters are copied
 // under the engine lock once per report, before sorting or printing.
@@ -4744,7 +4741,7 @@ static double Com_Mean( const timing_t *s ) {
 }
 
 void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta ) {
-	FAIR_FETCH_ADD( &com_movementSteps, (unsigned int)count );
+	com_movementSteps += count;
 	if ( !com_measureLocks )
 		return;
 	simStats.cmds += count;
@@ -4840,8 +4837,10 @@ static int64_t Com_PhysicsStep( void ) {
 		if ( com_cl_running->integer ) {
 			CL_SendCmdAt( Sys_Milliseconds() );
 		}
-		Frame_Advance( &physics.commands, Sys_Microseconds() );
-		FAIR_FETCH_ADD( &com_backendIterations, 1 );
+		// A tick that became due while sending is still pending. Advancing
+		// from the finish time would discard it and shift the entire grid.
+		Frame_Advance( &physics.commands, now );
+		Com_RecordBackendFrame( now );
 	}
 
 	if ( !com_sv_running->integer ) {
@@ -4978,8 +4977,9 @@ static void Com_PumpDuringWait( void ) {
 		Com_PhysicsStep();
 }
 
-static void Com_PaceFrame( qboolean noDelay ) {
+static int Com_PaceFrame( qboolean noDelay ) {
 	int64_t beforeWait, now, late = 0;
+	int frameTime;
 	if ( com_measureLocks != (com_frameStats->integer != 0) ) {
 		com_measureLocks = com_frameStats->integer != 0;
 		Com_Memset( &frameStats, 0, sizeof( frameStats ) );
@@ -5002,8 +5002,12 @@ static void Com_PaceFrame( qboolean noDelay ) {
 		late = now - com_pacer.deadline;
 		Frame_Advance( &com_pacer, now );
 	}
+	// Sample both parts of the render clock before diagnostics, event
+	// dispatch and contention on the engine lock can shift its phase.
+	frameTime = Sys_MillisecondsFraction( &com_frameFractionUs );
 	if ( com_measureLocks )
 		Com_ReportFrameStats( now, beforeWait, late, noDelay ? 0 : com_pacer.period );
+	return frameTime;
 }
 #endif
 
@@ -5015,6 +5019,9 @@ Com_Frame
 void Com_Frame( qboolean noDelay ) {
 	int msec, realMsec;
 	int gameMsec;
+#ifndef DEDICATED
+	int frameTime = 0;
+#endif
 	int	timeBeforeFirstEvents;
 	int	timeBeforeServer;
 	int	timeBeforeEvents;
@@ -5055,7 +5062,7 @@ void Com_Frame( qboolean noDelay ) {
 
 #ifndef DEDICATED
 	if ( !com_dedicated->integer ) {
-		Com_PaceFrame( noDelay );
+		frameTime = Com_PaceFrame( noDelay );
 	} else {
 		com_pacer.rate = 0;
 #else
@@ -5082,9 +5089,17 @@ void Com_Frame( qboolean noDelay ) {
 		timeBeforeFirstEvents = Sys_Milliseconds();
 
 	lastTime = com_frameTime;
-	com_frameTime = Com_EventLoop();
-	// Later input pumps must not change the phase of this render frame.
-	com_frameFractionUs = eventFractionUs;
+#ifndef DEDICATED
+	if ( com_pacer.rate && com_journalFile == FS_INVALID_HANDLE ) {
+		Com_EventLoop();
+		com_frameTime = frameTime;
+	} else
+#endif
+	{
+		// Dedicated, unpaced and journaled frames follow event time.
+		com_frameTime = Com_EventLoop();
+		com_frameFractionUs = eventFractionUs;
+	}
 	realMsec = com_frameTime - lastTime;
 
 	Cbuf_Execute();

@@ -1080,13 +1080,12 @@ extern	int		time_game;
 extern	int		time_frontend;
 extern	int		time_backend;		// renderer backend time
 
-// command scheduler iteration and movement step rates for cg_drawBackendFPS
-void	Com_GetFrameRates( int *backendFps, int *movementFps ); // render thread only
-
 extern	int		com_frameTime;
 extern	int		com_frameFractionUs;
 
 #ifndef DEDICATED
+// Called by the HUD while holding the engine lock.
+void	Com_GetFrameRates( int *backendFps, int *movementFps );
 extern	qboolean	gw_minimized;
 extern	qboolean	gw_active;
 #endif
