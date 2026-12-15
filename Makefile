@@ -37,6 +37,7 @@ USE_SDL          = 1
 USE_CURL         = 1
 USE_LOCAL_HEADERS= 0
 USE_SYSTEM_JPEG  = 0
+USE_BUNDLED_ZLIB = 1
 
 USE_OGG_VORBIS    = 1
 USE_SYSTEM_OGG    = 0
@@ -494,14 +495,27 @@ ifdef MINGW
     else
       CLIENT_LDFLAGS += -L$(MOUNT_DIR)/libcurl/windows/mingw/lib64
     endif
-    # Bundled static libcurl needs zlib symbols (inflate/deflate). Do NOT
-    # link the toolchain zlib with -lz: toolchains without a static libz.a
-    # (e.g. the old MSYS2/MSYS32 CI toolchains) then silently fall back to
-    # libz.dll.a, the exe imports zlib1.dll, and a clean Windows without
-    # MSYS2 fails to start (loader error before main). Instead compile the
-    # vendored zlib sources in code/libz statically into the client
-    # (see ZOBJ below), so no zlib1.dll is ever needed or shipped.
-    CLIENT_LDFLAGS += -lcurl -lcrypt32
+    # Bundled static libcurl needs zlib symbols (inflate/deflate). By
+    # default (USE_BUNDLED_ZLIB=1) compile the vendored zlib sources in
+    # code/libz statically into the client (see ZOBJ below): no toolchain
+    # libz.a is needed and the exe never imports zlib1.dll. Do NOT link
+    # the toolchain zlib with plain -lz by default: toolchains without a
+    # static libz.a (e.g. the old MSYS2/MSYS32 CI toolchains) then silently
+    # fall back to libz.dll.a, the exe imports zlib1.dll, and a clean
+    # Windows without MSYS2 fails to start (loader error before main).
+    # USE_BUNDLED_ZLIB=0 is an explicit opt-out that restores the toolchain
+    # -lz link (static when libz.a is available, dynamic otherwise - in
+    # the dynamic case zlib1.dll must be shipped next to the exe).
+    ifeq ($(USE_BUNDLED_ZLIB),1)
+      CLIENT_LDFLAGS += -lcurl -lcrypt32
+    else
+      MINGW_STATIC_ZLIB := $(shell $(CC) -print-file-name=libz.a 2>/dev/null)
+      ifneq ($(filter-out libz.a,$(MINGW_STATIC_ZLIB)),)
+        CLIENT_LDFLAGS += -lcurl -Wl,-Bstatic -lz -Wl,-Bdynamic -lcrypt32
+      else
+        CLIENT_LDFLAGS += -lcurl -lz -lcrypt32
+      endif
+    endif
   endif
 
   ifeq ($(USE_OGG_VORBIS),1)
@@ -1273,7 +1287,9 @@ ifeq ($(USE_CURL),1)
   Q3OBJ += $(B)/client/cl_curl.o
 ifdef MINGW
   ifeq ($(USE_CURL_DLOPEN),0)
-    Q3OBJ += $(ZOBJ)
+    ifeq ($(USE_BUNDLED_ZLIB),1)
+      Q3OBJ += $(ZOBJ)
+    endif
   endif
 endif
 endif
