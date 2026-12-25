@@ -588,7 +588,10 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 	desc.imageArrayLayers = 1;
 	desc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	if ( !vk.fboActive ) {
-		desc.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		desc.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		if ( vk.clearAttachment ) {
+			desc.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		}
 	}
 	desc.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	desc.queueFamilyIndexCount = 0;
@@ -596,6 +599,16 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 	desc.preTransform = surface_caps.currentTransform;
 	//desc.compositeAlpha = get_composite_alpha( surface_caps.supportedCompositeAlpha );
 	desc.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+#ifdef __APPLE__
+	// Avoid Direct-to-Display drawable stalls in fullscreen IMMEDIATE mode.
+	// Only the FBO gamma pass guarantees opaque alpha in the presented image.
+	if ( glConfig.isFullscreen && vk.fboActive && present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ) {
+		if ( surface_caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR )
+			desc.compositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+		else if ( surface_caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR )
+			desc.compositeAlpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+	}
+#endif
 	desc.presentMode = present_mode;
 	desc.clipped = VK_TRUE;
 	desc.oldSwapchain = VK_NULL_HANDLE;

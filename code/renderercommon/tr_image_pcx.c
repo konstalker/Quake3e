@@ -60,11 +60,9 @@ void R_LoadPCX ( const char *filename, byte **pic, int *width, int *height)
 	int		len;
 	unsigned char	dataByte = 0, runLength = 0;
 	byte	*out, *pix;
-	unsigned short w, h;
+	unsigned int w, h, stride, x, y, i, size;
 	byte	*pic8;
 	byte	*palette;
-	int	i;
-	unsigned size = 0;
 
 	if (width)
 		*width = 0;
@@ -93,65 +91,67 @@ void R_LoadPCX ( const char *filename, byte **pic, int *width, int *height)
 	pcx = (pcx_t *)raw.b;
 	end = raw.b+len;
 
-	w = LittleShort(pcx->xmax)+1;
-	h = LittleShort(pcx->ymax)+1;
-	size = w*h;
+	w = (unsigned short)LittleShort(pcx->xmax) - (unsigned short)LittleShort(pcx->xmin) + 1;
+	h = (unsigned short)LittleShort(pcx->ymax) - (unsigned short)LittleShort(pcx->ymin) + 1;
+	stride = (unsigned short)LittleShort(pcx->bytes_per_line);
 
 	if (pcx->manufacturer != 0x0a
 		|| pcx->version != 5
 		|| pcx->encoding != 1
 		|| pcx->color_planes != 1
 		|| pcx->bits_per_pixel != 8
+		|| w == 0
+		|| h == 0
 		|| w >= 1024
-		|| h >= 1024)
+		|| h >= 1024
+		|| stride < w)
 	{
-		ri.Printf (PRINT_ALL, "Bad or unsupported pcx file %s (%dx%d@%d)\n", filename, w, h, pcx->bits_per_pixel);
+		ri.Printf (PRINT_ALL, "Bad or unsupported pcx file %s (%ux%u@%d)\n", filename, w, h, pcx->bits_per_pixel);
+		ri.FS_FreeFile (raw.v);
 		return;
 	}
 
-	pix = pic8 = ri.Malloc ( size );
-
-	raw.b = pcx->data;
-	// FIXME: should use bytes_per_line but original q3 didn't do that either
-	while(pix < pic8+size)
-	{
-		if(runLength > 0) {
-			*pix++ = dataByte;
-			--runLength;
-			continue;
-		}
-
-		if(raw.b+1 > end)
-			break;
-		dataByte = *raw.b++;
-
-		if((dataByte & 0xC0) == 0xC0)
-		{
-			if(raw.b+1 > end)
-				break;
-			runLength = dataByte & 0x3F;
-			dataByte = *raw.b++;
-		}
-		else
-			runLength = 1;
-	}
-
-	if(pix < pic8+size)
-	{
-		ri.Printf (PRINT_ALL, "PCX file truncated: %s\n", filename);
-		ri.FS_FreeFile (pcx);
-		ri.Free (pic8);
-	}
-
-	if (raw.b-(byte*)pcx >= end - (byte*)769 || end[-769] != 0x0c)
+	if ((unsigned)len < sizeof(pcx_t) + 769 || end[-769] != 0x0c)
 	{
 		ri.Printf (PRINT_ALL, "PCX missing palette: %s\n", filename);
 		ri.FS_FreeFile (pcx);
-		ri.Free (pic8);
 		return;
 	}
 
-	palette = end-768;
+	palette = end - 768;
+	end -= 769;
+	size = w * h;
+	pic8 = ri.Malloc ( size );
+
+	raw.b = pcx->data;
+	for (y = 0; y < h; y++)
+	{
+		for (x = 0; x < stride; )
+		{
+			unsigned int count;
+			if (!runLength)
+			{
+				if (raw.b >= end)
+					goto truncated;
+				dataByte = *raw.b++;
+				if ((dataByte & 0xC0) == 0xC0)
+				{
+					if (raw.b >= end)
+						goto truncated;
+					runLength = dataByte & 0x3F;
+					dataByte = *raw.b++;
+				}
+				else
+					runLength = 1;
+			}
+
+			count = runLength < stride - x ? runLength : stride - x;
+			if (x < w)
+				Com_Memset(pic8 + y * w + x, dataByte, count < w - x ? count : w - x);
+			x += count;
+			runLength -= count;
+		}
+	}
 
 	pix = out = ri.Malloc(4 * size );
 	for (i = 0 ; i < size ; i++)
@@ -171,6 +171,12 @@ void R_LoadPCX ( const char *filename, byte **pic, int *width, int *height)
 
 	*pic = out;
 
+	ri.FS_FreeFile (pcx);
+	ri.Free (pic8);
+	return;
+
+truncated:
+	ri.Printf (PRINT_ALL, "PCX file truncated: %s\n", filename);
 	ri.FS_FreeFile (pcx);
 	ri.Free (pic8);
 }

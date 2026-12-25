@@ -93,12 +93,12 @@ Copy the resulting binaries from created `build` directory or use command:
 
 ### macos
 
-* install the official SDL2 framework to /Library/Frameworks
+* SDL2 is bundled by default (`USE_LOCAL_HEADERS=1`); to use a system framework instead, install SDL2.framework to `/Library/Frameworks` and pass `USE_LOCAL_HEADERS=0`
 * `brew install molten-vk` or install Vulkan SDK to use MoltenVK library
 
-Build with: `make`
+Build with `make` (binaries only) or `make app` (creates `quake3e.app` in the release build directory). `make app` requires a single client build; do not use `RENDERER_DEFAULT=both` or `BUILD_CLIENT=0`.
 
-Copy the resulting binaries from created `build` directory
+Copy the resulting binaries or `quake3e.app` bundle from the `build` directory to your Quake 3 folder (e.g. launch mods with `open -n quake3e.app --args +set fs_game cpma`)
 
 ---
 

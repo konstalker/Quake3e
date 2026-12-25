@@ -9,6 +9,8 @@
 
 clientStatic_t cls;
 static cvar_t settings;
+static const char homePath[] = "/test-home";
+static char removedPath[MAX_OSPATH];
 cvar_t *cl_dlDirectory = &settings;
 cvar_t *com_developer = &settings;
 void QDECL Com_Printf( const char *fmt, ... ) { (void)fmt; }
@@ -18,7 +20,17 @@ void Cvar_Set( const char *name, const char *value ) { (void)name; (void)value; 
 void Cvar_SetIntegerValue( const char *name, int value ) { (void)name; (void)value; }
 void Sys_UnloadLibrary( void *handle ) { assert( !handle ); }
 void FS_FCloseFile( fileHandle_t handle ) { (void)handle; assert( 0 ); }
-void FS_Remove( const char *path ) { (void)path; }
+const char *Cvar_VariableString( const char *name ) {
+	assert( strcmp( name, "fs_homepath" ) == 0 );
+	return homePath;
+}
+char *FS_BuildOSPath( const char *base, const char *game, const char *qpath ) {
+	static char path[MAX_OSPATH];
+	assert( !qpath );
+	Com_sprintf( path, sizeof( path ), "%s%c%s", base, PATH_SEP, game );
+	return path;
+}
+void FS_Remove( const char *path ) { Q_strncpyz( removedPath, path, sizeof( removedPath ) ); }
 const char *FS_GetBaseGameDir( void ) { return "baseq3"; }
 const char *FS_GetCurrentGameDir( void ) { return "baseq3"; }
 qboolean Key_IsDown( int key ) { (void)key; return qfalse; }
@@ -40,12 +52,17 @@ int main( void )
 	for ( i = 0; i < sizeof( cases ) / sizeof( cases[0] ); i++ )
 	{
 		download_t dl = { 0 };
+		char expectedPath[MAX_OSPATH];
 		assert( Com_DL_Begin( &dl, "map name.pk3", cases[i].base, qfalse ) );
 		printf( "%u %s %d\n", i, dl.URL, dl.headerCheck );
 		fflush( stdout );
 		assert( strcmp( dl.URL, cases[i].url ) == 0 );
 		assert( dl.headerCheck == cases[i].header );
+		assert( dl.TempName[0] );
+		Com_sprintf( expectedPath, sizeof( expectedPath ), "%s%c%s", homePath, PATH_SEP, dl.TempName );
+		removedPath[0] = '\0';
 		Com_DL_Cleanup( &dl );
+		assert( strcmp( removedPath, expectedPath ) == 0 && !dl.TempName[0] );
 	}
 	return 0;
 }

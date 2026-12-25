@@ -1621,6 +1621,17 @@ install: release
 		fi \
 	done
 
+ifeq ($(PLATFORM),darwin)
+.PHONY: app
+ifeq ($(or $(filter 0,$(BUILD_CLIENT)),$(filter 1,$(DUAL_CLIENTS))),)
+app: release
+	BUILD_DIR="$(BUILD_DIR)" ./make-macosx-app.sh release $(ARCH)
+else
+app:
+	$(error make app requires a single client build (BUILD_CLIENT=1 and RENDERER_DEFAULT other than both))
+endif
+endif
+
 clean: clean-debug clean-release
 
 clean2:
