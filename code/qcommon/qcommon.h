@@ -215,6 +215,11 @@ const char	*NET_AdrToStringwPort( const netadr_t *a );
 int         NET_StringToAdr( const char *s, netadr_t *a, netadrtype_t family );
 #ifndef DEDICATED
 qboolean	NET_GetLoopPacket( netsrc_t sock, netadr_t *net_from, msg_t *net_message );
+// Hand off nonblocking reads under the engine lock. Dispatch stays on main.
+void		NET_SetRenderBusy( qboolean busy );
+void		NET_ClearInbox( void );
+void		NET_StagePackets( void );
+int			NET_PollFrame( int timeout, int64_t deadline, int64_t *dispatchUs );
 #endif
 #ifdef USE_IPV6
 void		NET_JoinMulticast6( void );

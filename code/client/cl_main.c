@@ -2968,12 +2968,6 @@ static void CL_CheckUserinfo( void ) {
 }
 
 
-static void CL_RenderFrame( void ) {
-	Com_UnlockEngine();
-	SCR_UpdateScreen();
-	Com_LockEngine();
-}
-
 /*
 ==================
 CL_Frame
@@ -2998,6 +2992,10 @@ void CL_Frame( int msec, int realMsec ) {
 		return;
 	}
 
+	// Until Com_Frame takes the lock again, the main thread won't poll
+	// UDP. Let the command worker timestamp datagrams during GPU waits.
+	NET_SetRenderBusy( qtrue );
+
 	// save the msec before checking pause
 	cls.realFrametime = realMsec;
 
@@ -3011,12 +3009,10 @@ void CL_Frame( int msec, int realMsec ) {
 			cls.frametime = msec;
 			cls.realtime += msec;
 			cls.framecount++;
-			CL_RenderFrame();
-			Com_UnlockEngine(); // audio/console state is main-thread only
+			Com_UnlockEngine();
+			SCR_UpdateScreen();
 			S_Update( realMsec );
 			Con_RunConsole();
-			Com_LockEngine();
-			Com_UnlockEngine();
 			return;
 		}
 	}
@@ -3118,20 +3114,14 @@ void CL_Frame( int msec, int realMsec ) {
 	// decide on the serverTime to render
 	CL_SetCGameTime();
 
-	// update the screen (lock released inside SCR_UpdateScreen
-	// while submitting to the GPU backend)
+	// SCR_UpdateScreen locks its frontend. Don't queue for the engine
+	// lock again between GPU submission and main-thread-only work.
 	cls.framecount++;
-	CL_RenderFrame();
-
-	// Audio, cinematics and console scrolling are main-thread only and
-	// never touched by the physics worker; don't block it on them.
 	Com_UnlockEngine();
+	SCR_UpdateScreen();
 	S_Update( realMsec );
 	SCR_RunCinematic();
 	Con_RunConsole();
-	Com_LockEngine();
-
-	Com_UnlockEngine();
 }
 
 

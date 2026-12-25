@@ -381,6 +381,10 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec ) {
 
 	R_IssueRenderCommands();
 
+	// R_PerformanceCounters clears backEnd.pc, including the timer.
+	if ( backEndMsec ) {
+		*backEndMsec = backEnd.pc.msec;
+	}
 	R_PerformanceCounters();
 
 	R_InitNextFrame();
@@ -389,11 +393,6 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec ) {
 		*frontEndMsec = tr.frontEndMsec;
 	}
 	tr.frontEndMsec = 0;
-
-	if ( backEndMsec ) {
-		*backEndMsec = backEnd.pc.msec;
-	}
-	backEnd.pc.msec = 0;
 
 	backEnd.throttle = qfalse;
 

@@ -332,6 +332,7 @@ rescan:
 		Com_Memset( cl.cmds, 0, sizeof( cl.cmds ) );
 		Com_Memset( &cl.cmdTiming, 0, sizeof( cl.cmdTiming ) );
 		Com_Memset( &cl.mouse, 0, sizeof( cl.mouse ) );
+		CL_ResetInterpolation();
 		// Keep the cgame's sequence number, but never resend cleared slots.
 		for ( i = 0; i < PACKET_BACKUP; i++ ) {
 			cl.outPackets[i].p_cmdNumber = cl.cmdNumber;
@@ -920,8 +921,10 @@ void CL_InitCGame( void ) {
 
 	Com_Memset( &renderMotion, 0, sizeof( renderMotion ) );
 	cl_interpolation = Cvar_Get( "cl_interpolation", "1", CVAR_ARCHIVE_ND | CVAR_PROTECTED );
-	Cvar_SetDescription( cl_interpolation, "Smooth rendered movement between command ticks without changing prediction or input." );
-
+	Cvar_SetDescription( cl_interpolation, "Three-point smoothing of camera, weapon and tracked scene objects without changing game state." );
+	cl_interpolationPredict = Cvar_Get( "cl_interpolationPredict", "0.5", CVAR_ARCHIVE_ND | CVAR_PROTECTED );
+	Cvar_CheckRange( cl_interpolationPredict, "0", "1", CV_FLOAT );
+	Cvar_SetDescription( cl_interpolationPredict, "Fraction of the camera interpolation delay to predict (0 to 1, at most 8 ms). Does not affect aim or remote players." );
 
 	t1 = Sys_Milliseconds();
 
@@ -1052,63 +1055,33 @@ or bursted delayed packets.
 static void CL_AdjustTimeDelta( void ) {
 	int		newDelta;
 	int		deltaDelta;
-	int		count, i;
 
 	cl.newSnapshots = qfalse;
-
-	// snapshots parsed since the last adjustment: the drift below
-	// is applied per snapshot, not per rendered frame, so the
-	// server-time estimate fed to the cgame (and thus prediction)
-	// evolves identically at any framerate even when several
-	// snapshots arrived during one long frame
-	count = cl.newSnapshotCount;
-	cl.newSnapshotCount = 0;
-	if ( count < 1 ) {
-		count = 1;
-	}
-	if ( count > 16 ) {
-		count = 16;
-	}
 
 	// the delta never drifts when replaying a demo
 	if ( clc.demoplaying ) {
 		return;
 	}
 
-	for ( i = 0; i < count; i++ ) {
-		newDelta = cl.snap.serverTime - cls.realtime;
-		deltaDelta = abs( newDelta - cl.serverTimeDelta );
-
-		if ( deltaDelta > RESET_TIME ) {
-			cl.serverTimeDelta = newDelta;
-			cl.oldServerTime = cl.snap.serverTime;	// FIXME: is this a problem for cgame?
-			cl.serverTime = cl.snap.serverTime;
-			if ( cl_showTimeDelta->integer ) {
-				Com_Printf( "<RESET> " );
-			}
-			break;	// further iterations would only slow-drift
-		} else if ( deltaDelta > 100 ) {
-			// fast adjust, cut the difference in half
-			if ( cl_showTimeDelta->integer ) {
-				Com_Printf( "<FAST> " );
-			}
-			cl.serverTimeDelta = ( cl.serverTimeDelta + newDelta ) >> 1;
-		} else {
-			// slow drift adjust, only move 1 or 2 msec
-
-			// if any of the frames between this and the previous snapshot
-			// had to be extrapolated, nudge our sense of time back a little
-			// the granularity of +1 / -2 is too high for timescale modified frametimes
-			if ( com_timescale->value == 0 || com_timescale->value == 1 ) {
-				if ( cl.extrapolatedSnapshot ) {
-					cl.extrapolatedSnapshot = qfalse;
-					cl.serverTimeDelta -= 2;
-				} else {
-					// otherwise, move our sense of time forward to minimize total latency
-					cl.serverTimeDelta++;
-				}
-			}
+	// A packet burst provides only one current snapshot and one observation
+	// of extrapolation. Reusing them would reverse the correction after a hitch.
+	newDelta = cl.snap.serverTime - cls.realtime;
+	deltaDelta = abs( newDelta - cl.serverTimeDelta );
+	if ( deltaDelta > RESET_TIME ) {
+		cl.serverTimeDelta = newDelta;
+		cl.oldServerTime = cl.serverTime = cl.snap.serverTime;
+		if ( cl_showTimeDelta->integer ) {
+			Com_Printf( "<RESET> " );
 		}
+	} else if ( deltaDelta > 100 ) {
+		if ( cl_showTimeDelta->integer ) {
+			Com_Printf( "<FAST> " );
+		}
+		cl.serverTimeDelta = ( cl.serverTimeDelta + newDelta ) >> 1;
+	} else if ( com_timescale->value == 0 || com_timescale->value == 1 ) {
+		// Back off after extrapolation, otherwise reduce latency slowly.
+		cl.serverTimeDelta += cl.extrapolatedSnapshot ? -2 : 1;
+		cl.extrapolatedSnapshot = qfalse;
 	}
 
 	if ( cl_showTimeDelta->integer ) {

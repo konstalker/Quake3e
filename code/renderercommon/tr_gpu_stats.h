@@ -10,7 +10,8 @@ typedef struct {
 typedef struct {
 	cvar_t *enabled;
 	int modificationCount;
-	int64_t start;
+	int64_t start, lastPresent;
+	gpuWait_t interval;
 #ifdef USE_VULKAN
 	gpuWait_t fence, acquire, present;
 #else
@@ -24,6 +25,14 @@ static ID_INLINE void RB_AddGPUWait( gpuWait_t *wait, int64_t usec )
 	wait->total += usec;
 	if ( usec > wait->peak )
 		wait->peak = usec;
+}
+
+// Count actual presentation calls, not render-loop iterations or stereo eyes.
+static ID_INLINE void RB_RecordPresent( gpuStats_t *stats, int64_t now )
+{
+	if ( stats->lastPresent )
+		RB_AddGPUWait( &stats->interval, now - stats->lastPresent );
+	stats->lastPresent = now;
 }
 
 typedef char gpuWaitText_t[48];
@@ -40,11 +49,18 @@ static ID_INLINE void RB_BeginGPUStats( gpuStats_t *stats )
 {
 	cvar_t *enabled = stats->enabled;
 	int64_t now = ri.Microseconds();
+	int64_t lastPresent = 0;
 
 	// Discard the old window on re-enable, even if no frames ran while off.
 	if ( stats->modificationCount == enabled->modificationCount ) {
 		if ( now - stats->start < 1000000 )
 			return;
+		lastPresent = stats->lastPresent;
+		if ( stats->interval.total ) {
+			gpuWaitText_t interval;
+			ri.Printf( PRINT_ALL, "Render: %.2f fps, present interval (us avg/peak) %s\n",
+				1000000.0 * stats->interval.count / stats->interval.total, RB_FormatGPUWait( &stats->interval, interval ) );
+		}
 #ifdef USE_VULKAN
 		if ( stats->fence.count || stats->acquire.count || stats->present.count ) {
 			gpuWaitText_t fence, acquire, present;
@@ -62,17 +78,20 @@ static ID_INLINE void RB_BeginGPUStats( gpuStats_t *stats )
 	stats->enabled = enabled;
 	stats->modificationCount = enabled->modificationCount;
 	stats->start = now;
+	stats->lastPresent = lastPresent;
 }
 
 #ifndef USE_VULKAN
 static ID_INLINE void RB_GLEndFrame( gpuStats_t *stats )
 {
 	if ( stats->enabled->integer && Q_stricmp( r_drawBuffer->string, "GL_FRONT" ) ) {
-		int64_t start;
+		int64_t start, end;
 		RB_BeginGPUStats( stats );
 		start = ri.Microseconds();
 		ri.GLimp_EndFrame();
-		RB_AddGPUWait( &stats->swap, ri.Microseconds() - start );
+		end = ri.Microseconds();
+		RB_AddGPUWait( &stats->swap, end - start );
+		RB_RecordPresent( stats, end );
 	} else {
 		ri.GLimp_EndFrame();
 	}

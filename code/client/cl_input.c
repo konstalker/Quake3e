@@ -799,7 +799,7 @@ commands takes precedence over rate limiting; duplicates use spare room.
 */
 static qboolean CL_PacketDue( qboolean last ) {
 	clCmdTiming_t *t = &cl.cmdTiming;
-	int previous, increment;
+	int previous;
 	qboolean full;
 
 	if ( clc.demoplaying || cls.state == CA_CINEMATIC ) {
@@ -819,14 +819,11 @@ static qboolean CL_PacketDue( qboolean last ) {
 		return full || last;
 	}
 
-	increment = t->step * cl_maxpackets->integer;
-	if ( increment >= 1000 ) {
-		t->packetAcc = 0;	// at most one packet per step; never bank excess
-		return qtrue;
-	}
-	t->packetAcc += increment;
-	if ( t->packetAcc >= 1000 ) {
-		t->packetAcc -= 1000;
+	// Accumulate the rate ratio, not rounded command lengths. At 120 Hz
+	// the 8/8/9 ms pattern must still send every command at a 120 pps cap.
+	t->packetAcc += MIN( cl_maxpackets->integer, t->rate );
+	if ( t->packetAcc >= t->rate ) {
+		t->packetAcc -= t->rate;
 		return qtrue;
 	}
 	if ( full ) {
@@ -872,6 +869,7 @@ static void CL_CreateNewCommandsAt( unsigned now ) {
 	if ( t->rate != rate ) {
 		t->rate = rate;
 		t->phase = 0;
+		t->packetAcc = 0;
 	}
 	t->lastNow = now;
 	// The worker polls at cl_cmdFPS. Only complete movement windows

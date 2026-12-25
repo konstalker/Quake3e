@@ -30,7 +30,8 @@ It is based on ioquake3-r1160 (latest non-SDL revision) with upstream patches an
 <li>hardcoded Shift+PrintScreen - for "\screenshotBMP"</li>
 <li><b>\com_maxfpsUnfocused</b> - will save cpu when inactive,set to your desktop refresh rate, for example</li>
 <li><b>\com_skipIdLogo</b> <font color=silver><b>0</b>|1</font>- skip playing idlogo movie at startup</li>
-<li><b>\com_yieldCPU </b>&lt;milliseconds&gt; - try to sleep specified amout of time between rendered frames when game is active, this will greatly reduce CPU load, use <b>0</b> only if you're experiencing some lags (also it is usually reduces performance on integrated graphics because CPU steals GPU's power budget)</li>
+<li><b>\com_yieldCPU</b> (0–16 ms, default 1) - maximum sleep between input pumps while pacing a frame. Both 0 and 1 use 1 ms.</li>
+<li><b>\com_frameStats 1</b> - report pacing, network and driver timing once per second. <b>Frame</b> measures frame starts; <b>Render</b> measures intervals between returns from swap/present, not monitor scanout. <b>Main</b> reports incoming UDP count, largest batch and active dispatch time (average/peak in microseconds, excluding socket sleep). <b>GPU wait</b> measures CPU time in driver calls.</li>
 <li><b>\r_defaultImage</b> <font color=silver>&lt;filename&gt;|#rgb|#rrggbb</font> - replace default (missing) image texture by either exact file or solid #rgb|#rrggbb background color</li>
 <li><b>\r_vbo</b> <font color=silver><b>0</b>|1</font> - use Vertex Buffer Objects to cache static map geometry, may improve FPS on modern GPUs, increases hunk memory usage by 15-30MB (map-dependent)</li>
 <div id="r_fbo"></div>
@@ -58,11 +59,12 @@ It is based on ioquake3-r1160 (latest non-SDL revision) with upstream patches an
 <li><a href="#video-pipe"><b>\video-pipe</b></a>&nbsp;<font color=silver>&lt;filename&gt;</font> - redirect captured video to ffmpeg input pipe and save encoded file as &lt;filename&gt;</li>
 <li><a href="#arr"><b>\r_renderWidth</b> &amp; <b>\r_renderHeight</b></a> - arbitrary resolution rendering, requires <b><a href="#r_fbo">\r_fbo 1</a></b></li>
 <li><b>\cl_conColor [RRR GGG BBB AAA]</b> - custom console color, <u>non-archived, use <b>\seta</b> command to set archive flag and store in config</u></li>
-<li><b>\cl_cmdFPS</b> (50–1000, default 500) - client scheduler frequency, independent of render FPS and server tick rate.</li>
+<li><b>\cl_cmdFPS</b> (50–1000, default 500) - client scheduler frequency, independent of render FPS and server tick rate. The worker sends movement packets and buffers incoming UDP during rendering. The main thread processes incoming packets in bounded batches between frames.</li>
 <li><b>\cg_drawBackendFPS</b> <font color=silver><b>0</b>|1</font> - draw generated movement steps per second on top and actual client command scheduler iterations per second (<b>\cl_cmdFPS</b>) below. Neither value counts rendered frames.</li>
 <li><b>\cg_backendFPSPos</b> <font color=silver>"x y"</font> - position (640x480 virtual coordinates) of the backend/movement FPS counter. Empty (default) uses the cg_drawFPS position (top right).</li>
 <li><b>\pmove_FPS</b> (default 125) - movement command rate for both prediction and the server. Use 0 for cl_cmdFPS, or 30–1000 capped at cl_cmdFPS. At 500/250 one movement command covers two scheduler iterations. Input events accumulate between commands. This does not override server or mod movement rules.</li>
-<li><b>\cl_interpolation</b> (default 1) - smooth first-person translation, attached models, and identifiable scene entities with one switch. Leaves aim angles, user commands, and snapshots unchanged. Ambiguous submissions and effects without an identity retain the mod's original rendering.</li>
+<li><b>\cl_interpolation</b> (default 1) - smooth first-person translation, the weapon and tracked world objects using three time-stamped positions. Identical models and sprites are matched by motion, not draw order. Ambiguous matches, teleports and beam effects retain the mod's positions. Aim, user commands and snapshots are unchanged.</li>
+<li><b>\cl_interpolationPredict</b> (0–1, default 0.5) - advance the camera and weapon by a fraction of the interpolation delay, up to 8 ms. At 125 movement steps/s, 0.5 reduces the nominal delay from 8 to 4 ms. Prediction is limited to 4 game units beyond the last position. Use 0 for the full delay. Remote objects stay on the cgame clock.</li>
 <li><b>\cl_autoNudge</b> <font color=silver>[<b>0</b>..1]</font> - automatic time nudge that uses your average ping as the time nudge, values:<br>
 &nbsp;&nbsp; 0 - use fixed <b>\cl_timeNudge</b><br>
 &nbsp;&nbsp; (0..1] - factor of median average ping to use as timenudge

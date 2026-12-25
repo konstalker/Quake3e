@@ -159,6 +159,27 @@ typedef union socks5_udp_request_s {
 static qboolean usingSocks = qfalse;
 static int networkingEnabled = 0;
 
+#ifndef DEDICATED
+// The command worker may read nonblocking sockets while the main thread
+// submits graphics. Only the main thread may parse packets (VM, FS, video).
+static struct {
+	netadr_t from;
+	msg_t msg;
+	byte data[MAX_MSGLEN_BUF];
+} inbox[32];
+static unsigned inboxHead, inboxCount;
+static qboolean renderBusy;
+
+void NET_SetRenderBusy( qboolean busy ) {
+	renderBusy = busy;
+}
+
+void NET_ClearInbox( void ) {
+	renderBusy = qfalse;
+	inboxHead = inboxCount = 0;
+}
+#endif
+
 static cvar_t	*net_enabled;
 
 static cvar_t	*net_socksEnabled;
@@ -651,7 +672,7 @@ static qboolean NET_GetPacket( netadr_t *net_from, msg_t *net_message, const fd_
 	socklen_t	fromlen;
 	int		err;
 
-	if ( ip_socket != INVALID_SOCKET && FD_ISSET(ip_socket, fdr) )
+	if ( ip_socket != INVALID_SOCKET && (!fdr || FD_ISSET(ip_socket, fdr)) )
 	{
 		fromlen = sizeof(from);
 		ret = recvfrom( ip_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen );
@@ -696,7 +717,7 @@ static qboolean NET_GetPacket( netadr_t *net_from, msg_t *net_message, const fd_
 	}
 
 #ifdef USE_IPV6
-	if ( ip6_socket != INVALID_SOCKET && FD_ISSET(ip6_socket, fdr) )
+	if ( ip6_socket != INVALID_SOCKET && (!fdr || FD_ISSET(ip6_socket, fdr)) )
 	{
 		fromlen = sizeof(from);
 		ret = recvfrom(ip6_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen);
@@ -725,7 +746,7 @@ static qboolean NET_GetPacket( netadr_t *net_from, msg_t *net_message, const fd_
 		}
 	}
 
-	if ( multicast6_socket != INVALID_SOCKET && multicast6_socket != ip6_socket && FD_ISSET(multicast6_socket, fdr) )
+	if ( multicast6_socket != INVALID_SOCKET && multicast6_socket != ip6_socket && (!fdr || FD_ISSET(multicast6_socket, fdr)) )
 	{
 		fromlen = sizeof(from);
 		ret = recvfrom(multicast6_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen);
@@ -1780,6 +1801,9 @@ static void NET_Config( qboolean enableNetworking ) {
 	}
 
 	if( stop ) {
+#ifndef DEDICATED
+		NET_ClearInbox();
+#endif
 		if ( ip_socket != INVALID_SOCKET ) {
 			closesocket( ip_socket );
 			ip_socket = INVALID_SOCKET;
@@ -1862,6 +1886,25 @@ void NET_Shutdown( void ) {
 }
 
 
+#ifndef DEDICATED
+// Both the ownership handoff and this call are under the engine lock.
+// Never wait for data or overwrite older datagrams during a command step.
+void NET_StagePackets( void ) {
+	int i;
+	if ( !renderBusy || !networkingEnabled )
+		return;
+	for ( i = 0; i < 4 && inboxCount < ARRAY_LEN( inbox ); i++ ) {
+		unsigned slot = (inboxHead + inboxCount) % ARRAY_LEN( inbox );
+		msg_t *msg = &inbox[slot].msg;
+		MSG_Init( msg, inbox[slot].data, MAX_MSGLEN );
+		if ( !NET_GetPacket( &inbox[slot].from, msg, NULL ) )
+			break;
+		msg->receivedTime = Sys_Milliseconds();
+		inboxCount++;
+	}
+}
+#endif
+
 static void NET_DispatchPacket( const netadr_t *from, msg_t *msg ) {
 	if ( net_dropsim->value > 0.0f && net_dropsim->value <= 100.0f &&
 		rand() < (int)(((double)RAND_MAX) / 100.0 * net_dropsim->value) )
@@ -1879,46 +1922,51 @@ static void NET_DispatchPacket( const netadr_t *from, msg_t *msg ) {
 #endif
 }
 
-static void NET_Event( const fd_set *fdr ) {
+static qboolean NET_Event( const fd_set *fdr ) {
 	byte data[MAX_MSGLEN_BUF];
 	netadr_t from;
 	msg_t msg;
-	for ( ;; ) {
-		MSG_Init( &msg, data, MAX_MSGLEN );
-		if ( !NET_GetPacket( &from, &msg, fdr ) )
-			break;
 #ifndef DEDICATED
-		msg.receivedTime = Sys_Milliseconds();
-#endif
-		NET_DispatchPacket( &from, &msg );
+	if ( inboxCount ) {
+		unsigned slot = inboxHead;
+		inboxHead = (inboxHead + 1) % ARRAY_LEN( inbox );
+		inboxCount--;
+		NET_DispatchPacket( &inbox[slot].from, &inbox[slot].msg );
+		return qtrue;
 	}
+#endif
+	MSG_Init( &msg, data, MAX_MSGLEN );
+	if ( !NET_GetPacket( &from, &msg, fdr ) )
+		return qfalse;
+#ifndef DEDICATED
+	msg.receivedTime = Sys_Milliseconds();
+#endif
+	NET_DispatchPacket( &from, &msg );
+	return qtrue;
 }
 
 
 /*
 ====================
-NET_Sleep
+NET_Wait
 
-Wait up to timeout microseconds, or poll without sleeping when zero.
-
-Returns qfalse on network event or qtrue in all other cases
+Wait up to timeout microseconds without holding the engine lock.
 ====================
 */
-qboolean NET_Sleep( int timeout )
+static qboolean NET_Wait( int timeout, fd_set *fdr )
 {
 	struct timeval tv;
-	fd_set fdr;
 	int retval;
 	SOCKET highestfd = INVALID_SOCKET;
 
 	if ( timeout < 0 )
 		timeout = 0;
 
-	FD_ZERO( &fdr );
+	FD_ZERO( fdr );
 
 	if ( ip_socket != INVALID_SOCKET )
 	{
-		FD_SET( ip_socket, &fdr );
+		FD_SET( ip_socket, fdr );
 
 		highestfd = ip_socket;
 	}
@@ -1926,10 +1974,15 @@ qboolean NET_Sleep( int timeout )
 #ifdef USE_IPV6
 	if ( ip6_socket != INVALID_SOCKET )
 	{
-		FD_SET( ip6_socket, &fdr );
+		FD_SET( ip6_socket, fdr );
 
 		if ( highestfd == INVALID_SOCKET || ip6_socket > highestfd )
 			highestfd = ip6_socket;
+	}
+	if ( multicast6_socket != INVALID_SOCKET && multicast6_socket != ip6_socket ) {
+		FD_SET( multicast6_socket, fdr );
+		if ( highestfd == INVALID_SOCKET || multicast6_socket > highestfd )
+			highestfd = multicast6_socket;
 	}
 #endif
 
@@ -1937,18 +1990,13 @@ qboolean NET_Sleep( int timeout )
 	{
 		if ( timeout )
 			Sys_SleepUs( timeout );
-		return qtrue;
+		return qfalse;
 	}
 
 	tv.tv_sec = timeout / 1000000;
 	tv.tv_usec = timeout - tv.tv_sec * 1000000;
 
-	retval = select( highestfd + 1, &fdr, NULL, NULL, &tv );
-
-	if ( retval > 0 ) {
-		NET_Event( &fdr );
-		return qfalse;
-	}
+	retval = select( highestfd + 1, fdr, NULL, NULL, &tv );
 
 	if ( retval == SOCKET_ERROR ) {
 #ifndef _WIN32
@@ -1957,8 +2005,54 @@ qboolean NET_Sleep( int timeout )
 		Com_Printf( S_COLOR_YELLOW "Warning: select() syscall failed: %s\n", 
 			NET_ErrorString() );
 	}
-	return qtrue;
+	return retval > 0;
 }
+
+// Dedicated and idle loops drain all ready datagrams. Return qfalse on data.
+qboolean NET_Sleep( int timeout ) {
+	fd_set fdr;
+#ifndef DEDICATED
+	if ( inboxCount ) {
+		while ( NET_Event( NULL ) )
+			;
+		return qfalse;
+	}
+#endif
+	if ( !NET_Wait( timeout, &fdr ) )
+		return qtrue;
+	while ( NET_Event( &fdr ) )
+		;
+	return qfalse;
+}
+
+#ifndef DEDICATED
+// Bound a client poll by both packet count and time. Always make progress
+// even if the previous frame exhausted its budget. A single parse (e.g.
+// gamestate) is indivisible, but the rest can wait for the next poll.
+int NET_PollFrame( int timeout, int64_t deadline, int64_t *dispatchUs ) {
+	fd_set fdr;
+	const fd_set *ready = NULL;
+	int64_t start = 0;
+	int count = 0;
+	if ( dispatchUs )
+		*dispatchUs = 0;
+	if ( !inboxCount && timeout > 0 ) {
+		if ( !NET_Wait( timeout, &fdr ) )
+			return 0;
+		ready = &fdr;
+	}
+	if ( dispatchUs )
+		start = Sys_Microseconds();
+	do {
+		if ( !NET_Event( ready ) )
+			break;
+		count++;
+	} while ( count < 32 && Sys_Microseconds() < deadline );
+	if ( dispatchUs && count )
+		*dispatchUs = Sys_Microseconds() - start;
+	return count;
+}
+#endif
 
 
 /*

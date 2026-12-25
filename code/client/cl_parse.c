@@ -325,7 +325,6 @@ static void CL_ParseSnapshot( msg_t *msg ) {
 	}
 
 	cl.newSnapshots = qtrue;
-	cl.newSnapshotCount++;
 
 	clc.eventMask |= EM_SNAPSHOT;
 }
@@ -440,7 +439,7 @@ void CL_SystemInfoChanged( qboolean onlyGame ) {
 
 		// Movement scheduling is local; cgame gets its settings through the VM bridge.
 		if ( !Q_stricmp( key, "pmove_fixed" ) || !Q_stricmp( key, "pmove_msec" ) || !Q_stricmp( key, "pmove_FPS" ) ||
-			!Q_stricmp( key, "cl_cmdFPS" ) || !Q_stricmp( key, "cl_interpolation" ) ) {
+			!Q_stricmp( key, "cl_cmdFPS" ) || !Q_stricmp( key, "cl_interpolation" ) || !Q_stricmp( key, "cl_interpolationPredict" ) ) {
 			continue;
 		}
 

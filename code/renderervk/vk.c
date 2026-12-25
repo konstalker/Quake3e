@@ -7674,8 +7674,12 @@ void vk_present_frame( void )
 	if ( timing )
 		start = ri.Microseconds();
 	res = qvkQueuePresentKHR( vk.queue, &present_info );
-	if ( timing )
-		RB_AddGPUWait( &backEnd.gpuStats.present, ri.Microseconds() - start );
+	if ( timing ) {
+		int64_t end = ri.Microseconds();
+		RB_AddGPUWait( &backEnd.gpuStats.present, end - start );
+		if ( res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR )
+			RB_RecordPresent( &backEnd.gpuStats, end );
+	}
 	switch ( res ) {
 		case VK_SUCCESS:
 			break;

@@ -715,14 +715,14 @@ void SCR_UpdateScreen( void ) {
 	// that case.
 	if ( uivm )
 	{
-		// XXX
-		int in_anaglyphMode = Cvar_VariableIntegerValue("r_anaglyphMode");
+		int in_anaglyphMode;
 
 		// building the frame (cgame/UI VM calls, renderer frontend)
 		// touches shared engine state; serialize against the
 		// physics thread, but release the lock for EndFrame so
 		// physics keeps ticking while the GPU swap waits
 		Com_LockEngine();
+		in_anaglyphMode = Cvar_VariableIntegerValue( "r_anaglyphMode" );
 		// if running in stereo, we need to draw the frame twice
 		if ( cls.glconfig.stereoEnabled || in_anaglyphMode) {
 			SCR_DrawScreenField( STEREO_LEFT );

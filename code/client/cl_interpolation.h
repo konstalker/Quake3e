@@ -3,6 +3,10 @@
 #ifndef CL_INTERPOLATION_H
 #define CL_INTERPOLATION_H
 
+#include <float.h>
+#include <limits.h>
+
+// Three raw positions, stored relative to the newest one for precision.
 typedef struct {
 	unsigned time;
 	vec3_t origin, delta, previousDelta;
@@ -10,18 +14,22 @@ typedef struct {
 	qboolean valid;
 } clMotion_t;
 
+static float CL_MotionLimit( int dt ) {
+	return 1.0f + 2.0f * dt;
+}
+
 // A rendered sample can span several ticks, or several frames can share
 // one tick. Always measure from raw positions, never the displayed result.
 static void CL_MotionOffset( clMotion_t *m, unsigned time, const vec3_t origin, int lagUs, vec3_t offset ) {
-	int dt = (int)(time - m->time);
+	int i, dt = (int)(time - m->time);
 	vec3_t delta;
-	float limit, fraction;
+	float t, span, maxMove = CL_MotionLimit( dt );
+	qboolean older;
 
 	VectorClear( offset );
 	VectorSubtract( origin, m->origin, delta );
-	limit = 1.0f + 2.0f * dt;
-	if ( !m->valid || dt < 0 || dt > 100 || !(DotProduct( delta, delta ) <= limit * limit) ) {
-		m->span = 0;
+	if ( !m->valid || dt < 0 || dt > 100 || !(DotProduct( delta, delta ) <= maxMove * maxMove) ) {
+		m->span = m->previousSpan = 0;
 	} else if ( dt > 0 ) {
 		m->previousSpan = m->span;
 		if ( m->span )
@@ -36,26 +44,54 @@ static void CL_MotionOffset( clMotion_t *m, unsigned time, const vec3_t origin, 
 	}
 	if ( !m->span || !lagUs )
 		return;
-	// Non-divisible command and pmove periods (e.g. 3 and 8 ms) can
-	// put the render target just before the penultimate sample.
-	if ( lagUs > m->span * 1000 && m->previousSpan ) {
-		lagUs -= m->span * 1000;
-		fraction = MIN( 1.0f, lagUs / (1000.0f * m->previousSpan) );
-		VectorScale( m->delta, -1.0f, offset );
-		VectorMA( offset, -fraction, m->previousDelta, offset );
-	} else {
-		fraction = MIN( 1.0f, lagUs / (1000.0f * m->span) );
-		VectorScale( m->delta, -fraction, offset );
+
+	// t is measured from the right endpoint of the selected interval.
+	// With two samples we can interpolate but cannot confirm a velocity.
+	older = lagUs > m->span * 1000 && m->previousSpan;
+	span = older ? m->previousSpan : m->span;
+	t = -(float)lagUs / 1000.0f + (older ? m->span : 0);
+	t = MAX( t, -span );
+	if ( !m->previousSpan ) {
+		VectorScale( m->delta, MIN( t, 0.0f ) / span, offset );
+		return;
+	}
+
+	for ( i = 0; i < 3; i++ ) {
+		float v0 = m->previousDelta[i] / m->previousSpan;
+		float v1 = m->delta[i] / m->span;
+		float v = older ? v0 : v1;
+		// The second divided difference fits the three samples even on
+		// unequal ticks. Bound both endpoint slopes to avoid overshoot.
+		float k = (v1 - v0) / (m->span + m->previousSpan);
+		float limit = fabsf( v ) / span;
+		k = MAX( -limit, MIN( k, limit ) );
+		if ( t > 0 ) {
+			// Continue only a confirmed direction, along the endpoint
+			// tangent rather than extrapolating a parabola indefinitely.
+			offset[i] = v0 * v1 > 0 ? t * (v1 + k * span) : 0;
+		} else {
+			offset[i] = t * (v + k * (t + span)) - (older ? m->delta[i] : 0);
+		}
+	}
+	if ( t > 0 ) {
+		float length2 = DotProduct( offset, offset );
+		if ( length2 > 16.0f )
+			VectorScale( offset, 4.0f / sqrtf( length2 ), offset );
 	}
 }
 
-// refEntity_t has no entity number. Only follow models with a unique
-// signature in both scenes. A hash collision disables matching, not drawing.
+typedef struct {
+	int index;
+	float best, second;
+} clMatch_t;
+
 typedef struct {
 	refEntityType_t type;
 	int model, skin, skinNum, shader, flags;
+	int slot, next;
 	clMotion_t motion;
-	unsigned scene;
+	vec3_t predicted;
+	clMatch_t match;
 } clModelMotion_t;
 
 typedef struct {
@@ -69,15 +105,16 @@ static struct {
 	qboolean collecting;
 	clMotion_t view;
 	int cmdRate, clientNum, teleport, serverId;
-	unsigned scene;
-	clModelMotion_t models[MAX_GENTITIES];
+	unsigned scene, modelTime;
+	int modelCount;
+	clModelMotion_t models[2][MAX_GENTITIES];
 } renderMotion;
 
-static cvar_t *cl_interpolation;
+static cvar_t *cl_interpolation, *cl_interpolationPredict;
 
 static void CL_ResetInterpolation( void ) {
 	renderMotion.view.valid = qfalse;
-	renderMotion.scene += 2; // invalidate all model histories without clearing the queue
+	renderMotion.modelCount = 0;
 }
 
 static void CL_BeginInterpolation( void ) {
@@ -123,47 +160,134 @@ static void CL_OffsetEntity( refEntity_t *ent, const vec3_t offset ) {
 }
 
 static int CL_ModelSlot( const refEntity_t *ent ) {
-	if ( (unsigned)ent->reType >= RT_MAX_REF_ENTITY_TYPE || ent->reType == RT_PORTALSURFACE ||
+	// Beam endpoints can move independently. Never translate them as a unit.
+	if ( (ent->reType != RT_MODEL && ent->reType != RT_SPRITE) ||
 		(ent->renderfx & (RF_FIRST_PERSON | RF_DEPTHHACK | RF_CROSSHAIR)) )
 		return -1;
-	return ((unsigned)ent->hModel * 31 + (unsigned)ent->customSkin * 17 + ent->customShader + (unsigned)ent->reType * 127) % MAX_GENTITIES;
+	return ((unsigned)ent->hModel * 31 + (unsigned)ent->customSkin * 17 + ent->customShader +
+		(unsigned)ent->reType * 127 + (unsigned)ent->skinNum * 7 + (unsigned)ent->renderfx) % MAX_GENTITIES;
 }
 
-static void CL_InterpolateModels( unsigned time ) {
-	int i, slot;
-	byte used[MAX_GENTITIES] = { 0 };
-	unsigned scene = ++renderMotion.scene;
+static const float *CL_ModelOrigin( const refEntity_t *ent ) {
+	// Multipart player models share this anchor even while their tags animate.
+	if ( ent->reType == RT_MODEL && (ent->renderfx & RF_LIGHTING_ORIGIN) )
+		return ent->lightingOrigin;
+	return ent->origin;
+}
 
+// Project onto the map diagonal. For a displacement of at most maxMove,
+// the projected change is at most sqrt(3)/4 of a cell. Rounding the old
+// sample to the nearest cell lets us check just two cells for the new one.
+static int CL_ModelBucket( int slot, const vec3_t origin, float scale, float bias ) {
+	float cell = (origin[0] + origin[1] + origin[2]) * scale + bias;
+	if ( !(fabsf( cell ) < (float)INT_MAX) )
+		return -1;
+	return ( (unsigned)slot + (unsigned)(int)floorf( cell ) ) % MAX_GENTITIES;
+}
 
-	for ( i = 0; i < renderMotion.count; i++ ) {
-		slot = CL_ModelSlot( &renderMotion.queue[i].ent );
-		if ( slot >= 0 && used[slot] < 2 )
-			used[slot]++;
+static void CL_ConsiderMatch( clMatch_t *m, int index, float distance2 ) {
+	if ( distance2 < m->best ) {
+		m->second = m->best;
+		m->best = distance2;
+		m->index = index;
+	} else if ( distance2 < m->second ) {
+		m->second = distance2;
 	}
-	for ( i = 0; i < renderMotion.count; i++ ) {
-		refEntity_t *ent = &renderMotion.queue[i].ent;
-		clModelMotion_t *m;
-		vec3_t offset;
-		slot = CL_ModelSlot( ent );
-		if ( slot < 0 || used[slot] != 1 )
+}
+
+static qboolean CL_HasUniqueMatch( const clMatch_t *m ) {
+	return m->index >= 0 && m->second > m->best * 1.25f + 0.001f;
+}
+
+// refEntity_t has no entity number. Match in both directions before changing
+// any history, so draw order can't decide who inherits a track at a crossing.
+static void CL_InterpolateModels( unsigned time ) {
+	const clMatch_t unmatched = { -1, FLT_MAX, FLT_MAX };
+	clModelMotion_t *prev = renderMotion.models[renderMotion.scene & 1];
+	clModelMotion_t *curr = renderMotion.models[(++renderMotion.scene) & 1];
+	int heads[MAX_GENTITIES] = { 0 };
+	byte sizes[MAX_GENTITIES] = { 0 };
+	int dt = (int)(time - renderMotion.modelTime);
+	float maxMove, scale;
+	int i, j;
+
+	if ( dt < 0 || dt > 100 ) {
+		renderMotion.modelCount = 0;
+		dt = 0;
+	}
+	maxMove = CL_MotionLimit( dt );
+	scale = 0.25f / maxMove;
+	for ( i = 0; i < renderMotion.modelCount; i++ ) {
+		clModelMotion_t *p = &prev[i];
+		int slot;
+		if ( p->slot < 0 )
 			continue;
-		m = &renderMotion.models[slot];
-		if ( scene - m->scene != 1 || m->type != ent->reType || m->model != ent->hModel || m->skin != ent->customSkin ||
-			m->skinNum != ent->skinNum || m->shader != ent->customShader || m->flags != ent->renderfx ) {
-			m->motion.valid = qfalse;
+		slot = CL_ModelBucket( p->slot, p->motion.origin, scale, 0.5f );
+		if ( slot < 0 || sizes[slot] > MAX_CLIENTS )
+			continue;
+		// Bound work for large clouds of identical particle sprites.
+		sizes[slot]++;
+		p->next = heads[slot];
+		heads[slot] = i + 1;
+		p->match = unmatched;
+		VectorCopy( p->motion.origin, p->predicted );
+		if ( p->motion.span ) {
+			float steps = MIN( 2.0f, (float)dt / p->motion.span );
+			VectorMA( p->predicted, steps, p->motion.delta, p->predicted );
 		}
-		m->scene = scene;
+	}
+
+	for ( i = 0; i < renderMotion.count; i++ ) {
+		const refEntity_t *ent = &renderMotion.queue[i].ent;
+		clModelMotion_t *m = &curr[i];
+		const float *origin = CL_ModelOrigin( ent );
+		int cell, side;
+		m->slot = CL_ModelSlot( ent );
+		if ( m->slot < 0 )
+			continue;
 		m->type = ent->reType;
 		m->model = ent->hModel;
 		m->skin = ent->customSkin;
 		m->skinNum = ent->skinNum;
 		m->shader = ent->customShader;
 		m->flags = ent->renderfx;
-		// World trajectories are evaluated at integer cgame time, NOT at
-		// local command ticks. Do not apply a second pmove delay to them.
-		CL_MotionOffset( &m->motion, time, ent->origin, 1000 - com_frameFractionUs, offset );
+		m->match = unmatched;
+		cell = CL_ModelBucket( m->slot, origin, scale, 0 );
+		if ( cell < 0 || sizes[cell] > MAX_CLIENTS || sizes[(cell + 1) % MAX_GENTITIES] > MAX_CLIENTS )
+			continue;
+		for ( side = 0; side < 2; side++ ) {
+			int head = heads[(cell + side) % MAX_GENTITIES];
+			for ( j = head - 1; j >= 0; j = prev[j].next - 1 ) {
+				clModelMotion_t *p = &prev[j];
+				float distance2;
+				if ( p->type != m->type || p->model != m->model || p->skin != m->skin || p->skinNum != m->skinNum ||
+					p->shader != m->shader || p->flags != m->flags || DistanceSquared( origin, p->motion.origin ) > maxMove * maxMove )
+					continue;
+				distance2 = DistanceSquared( origin, p->predicted );
+				CL_ConsiderMatch( &m->match, j, distance2 );
+				CL_ConsiderMatch( &p->match, i, distance2 );
+			}
+		}
+	}
+
+	for ( i = 0; i < renderMotion.count; i++ ) {
+		refEntity_t *ent = &renderMotion.queue[i].ent;
+		clModelMotion_t *m = &curr[i];
+		vec3_t offset;
+		if ( m->slot < 0 )
+			continue;
+		j = m->match.index;
+		if ( CL_HasUniqueMatch( &m->match ) && prev[j].match.index == i && CL_HasUniqueMatch( &prev[j].match ) )
+			m->motion = prev[j].motion;
+		else
+			m->motion.valid = qfalse;
+		// World trajectories already follow cgame time. Never apply the
+		// local command delay or camera prediction to a remote player.
+		CL_MotionOffset( &m->motion, time, CL_ModelOrigin( ent ), 1000 - com_frameFractionUs, offset );
 		CL_OffsetEntity( ent, offset );
 	}
+	renderMotion.modelCount = renderMotion.count;
+	renderMotion.modelTime = time;
 }
 
 static void CL_InterpolateView( refdef_t *view ) {
@@ -172,9 +296,9 @@ static void CL_InterpolateView( refdef_t *view ) {
 	int age = (int)((unsigned)com_frameTime - cmd->time);
 
 	int cadence = cmd->rate ? cmd->rate : 1000 / MAX( 1, cmd->step );
-	int delay = (999 + cadence) / cadence;
+	int delayUs = ( (999 + cadence) / cadence ) * 1000;
 	int teleport = ps->eFlags & EF_TELEPORT_BIT;
-	int lagUs, i;
+	int leadUs, lagUs, i;
 	vec3_t offset;
 
 	if ( renderMotion.cmdRate != cadence ||
@@ -193,10 +317,12 @@ static void CL_InterpolateView( refdef_t *view ) {
 		return;
 	}
 
-	// Command timestamps truncate the worker's sub-ms phase. Just before
-	// the next tick, clamping to the last origin would briefly stop the
-	// camera. Continue its last displacement for at most that missing ms.
-	lagUs = MAX( -1000, (delay - age) * 1000 - com_frameFractionUs );
+	// A movement window may finish between worker polls. The lead shifts
+	// the target on the render clock; don't clamp it to the poll phase.
+	// With prediction off retain just the old sub-ms timestamp correction.
+	leadUs = MIN( 8000, (int)(delayUs * cl_interpolationPredict->value) );
+	lagUs = delayUs - leadUs - age * 1000 - com_frameFractionUs;
+	lagUs = MAX( lagUs, leadUs ? -8000 : -1000 );
 	CL_MotionOffset( &renderMotion.view, cmd->lastStamp, view->vieworg, lagUs, offset );
 	VectorAdd( view->vieworg, offset, view->vieworg );
 	for ( i = 0; i < renderMotion.count; i++ ) {

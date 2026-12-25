@@ -391,6 +391,11 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 	Com_LockEngine();
 
 	com_errorEntered = qtrue;
+#ifndef DEDICATED
+	// A drop can bypass the normal post-render handoff.
+	if ( !com_isPhysics )
+		NET_ClearInbox();
+#endif
 
 	Cvar_SetIntegerValue( "com_errorCode", code );
 
@@ -4282,7 +4287,7 @@ void Com_Init( char *commandLine ) {
 	Cvar_SetDescription( com_presentMode, "Actual Vulkan swapchain presentation mode (empty for OpenGL)." );
 	com_frameStats = Cvar_Get( "com_frameStats", "0", CVAR_TEMP );
 	Cvar_CheckRange( com_frameStats, "0", "1", CV_INTEGER );
-	Cvar_SetDescription( com_frameStats, "Report frame times, pacing, lock waits, packet polls, command batches and GPU driver waits once per second." );
+	Cvar_SetDescription( com_frameStats, "Report frame and presentation intervals, pacing, lock waits, UDP processing, command batches and GPU driver waits once per second." );
 
 	com_maxfpsUnfocused = Cvar_Get( "com_maxfpsUnfocused", "60", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_maxfpsUnfocused, "0", "1000", CV_INTEGER );
@@ -4724,9 +4729,9 @@ typedef struct {
 
 static simulationStats_t simStats;
 static struct {
-	int64_t start, lastFrame, lastPoll;
-	timing_t work, wait, late, lock, poll, refresh;
-	int samples[2048], count, missed;
+	int64_t start, lastFrame;
+	timing_t work, wait, late, lock, poll, refresh, dispatch;
+	int samples[2048], count, missed, packets, maxPackets;
 } frameStats;
 
 static void Com_Sample( timing_t *s, int64_t us ) {
@@ -4787,10 +4792,11 @@ static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late,
 	Com_Printf( "Frame (us) n:%d avg:%.0f p50:%d p95:%d p99:%d p99.9:%d max:%d missed:%d\n",
 		n, Com_Mean( &frameStats.work ) + Com_Mean( &frameStats.wait ), samples[(n-1)/2],
 		samples[(n*95-1)/100], samples[(n*99-1)/100], samples[(n*999-1)/1000], samples[n-1], frameStats.missed );
-	Com_Printf( "Main (us avg/peak) work:%.0f/%.0f wait:%.0f/%.0f late:%.0f/%.0f lock:%.0f/%.0f pollGap:%.0f/%.0f refresh:%d/%.0f\n",
+	Com_Printf( "Main (us avg/peak) work:%.0f/%.0f wait:%.0f/%.0f late:%.0f/%.0f lock:%.0f/%.0f pollGap:%.0f/%.0f refresh:%d/%.0f UDP:%d maxBatch:%d dispatch:%.0f/%.0f\n",
 		Com_Mean( &frameStats.work ), (double)frameStats.work.peak, Com_Mean( &frameStats.wait ), (double)frameStats.wait.peak,
 		Com_Mean( &frameStats.late ), (double)frameStats.late.peak, Com_Mean( &frameStats.lock ), (double)frameStats.lock.peak,
-		Com_Mean( &frameStats.poll ), (double)frameStats.poll.peak, frameStats.refresh.count, (double)frameStats.refresh.peak );
+		Com_Mean( &frameStats.poll ), (double)frameStats.poll.peak, frameStats.refresh.count, (double)frameStats.refresh.peak,
+		frameStats.packets, frameStats.maxPackets, Com_Mean( &frameStats.dispatch ), (double)frameStats.dispatch.peak );
 	Com_Printf( "Physics (us avg/peak) step:%.0f/%.0f interval:%.0f/%.0f lock:%.0f/%.0f sv:%d cmds:%d maxBatch:%d deltaMs:%d..%d droppedMs:%.0f\n",
 		Com_Mean( &sim.step ), (double)sim.step.peak, Com_Mean( &sim.interval ), (double)sim.interval.peak,
 		Com_Mean( &sim.lock ), (double)sim.lock.peak, sim.ticks, sim.cmds, sim.maxBatch, sim.minDelta, sim.maxDelta, (double)sim.dropped );
@@ -4836,7 +4842,9 @@ static int64_t Com_PhysicsStep( void ) {
 
 		if ( com_cl_running->integer ) {
 			CL_SendCmdAt( Sys_Milliseconds() );
+			NET_StagePackets();
 		}
+		NET_FlushPacketQueue( 0 );
 		// A tick that became due while sending is still pending. Advancing
 		// from the finish time would discard it and shift the entire grid.
 		Frame_Advance( &physics.commands, now );
@@ -4961,13 +4969,22 @@ int Com_FrameRateMilliHz( void ) {
 }
 
 static void Com_PollNetwork( int timeoutUs ) {
-	if ( com_measureLocks ) {
-		int64_t now = Sys_Microseconds();
-		if ( frameStats.lastPoll )
-			Com_Sample( &frameStats.poll, now - frameStats.lastPoll );
-		frameStats.lastPoll = now;
+	static int64_t lastPoll;
+	int64_t now = Sys_Microseconds();
+	int64_t gap = lastPoll ? now - lastPoll : 0;
+	int64_t deadline = Frame_PacketDeadline( com_pacer.rate ? com_pacer.deadline : now, now, gap );
+	int64_t dispatchUs;
+	int packets;
+	if ( com_measureLocks && lastPoll )
+		Com_Sample( &frameStats.poll, gap );
+	lastPoll = now;
+	packets = NET_PollFrame( timeoutUs, deadline, com_measureLocks ? &dispatchUs : NULL );
+	if ( com_measureLocks && packets ) {
+		frameStats.packets += packets;
+		if ( packets > frameStats.maxPackets )
+			frameStats.maxPackets = packets;
+		Com_Sample( &frameStats.dispatch, dispatchUs );
 	}
-	NET_Sleep( timeoutUs );
 }
 
 static void Com_PumpDuringWait( void ) {
@@ -5193,7 +5210,11 @@ void Com_Frame( qboolean noDelay ) {
 #endif
 
 	Com_LockEngine();
+#ifndef DEDICATED
+	NET_SetRenderBusy( qfalse );
+#else
 	NET_FlushPacketQueue( 0 );
+#endif
 
 	gameMsec = time_game;
 	time_game = 0;

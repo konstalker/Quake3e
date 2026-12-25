@@ -93,8 +93,18 @@ static ID_INLINE void Frame_SleepUntil( int64_t deadline, qboolean background ) 
 	Frame_WaitTail( deadline );
 }
 
-// A missed deadline, short remainder, timedemo or blocking present must
-// never skip inbound UDP. The event pump only services OS and loopback.
+#define FRAME_PACKET_GUARD_US 250
+
+static ID_INLINE int64_t Frame_PacketDeadline( int64_t deadline, int64_t now, int64_t pollGap ) {
+	// A blocking present can leave no spare time on every frame. Reserve
+	// 2.5% of the poll interval (100 us to 1 ms) to keep up with incoming
+	// snapshots, instead of limiting expensive packets to one per frame.
+	int64_t allowance = MIN( 1000, MAX( 100, pollGap / 40 ) );
+	return MAX( deadline - FRAME_PACKET_GUARD_US, now + allowance );
+}
+
+// Stop starting new packet batches near the deadline. The last sleep is
+// timed separately so packet handling cannot train the OS wake-up guard.
 static ID_INLINE int64_t Frame_Wait( int64_t deadline, int chunkUs, qboolean background,
 	void (*pump)(void), void (*pollNet)(int) ) {
 	static int guardUs = FRAME_GUARD_US;
@@ -117,24 +127,28 @@ static ID_INLINE int64_t Frame_Wait( int64_t deadline, int chunkUs, qboolean bac
 			pump();
 			now = Sys_Microseconds();
 		}
-#ifdef _WIN32
-		// Winsock select cannot reliably sleep for fractional milliseconds.
-		pollNet( 0 );
-		polled = qtrue;
-		now = Sys_Microseconds();
-#endif
-		// Recheck after processing input and packets, not just before them.
 		target = deadline - guardUs;
+#ifndef _WIN32
+		// Keep select wakeups for longer waits. Winsock select cannot
+		// reliably sleep for fractional milliseconds.
+		if ( target - now > 1000 ) {
+			int64_t budget = target - now - FRAME_PACKET_GUARD_US;
+			pollNet( budget > chunkUs ? chunkUs : (int)budget );
+			polled = qtrue;
+			now = Sys_Microseconds();
+			continue;
+		}
+#endif
+		if ( !polled || deadline - now > FRAME_PACKET_GUARD_US ) {
+			pollNet( 0 );
+			polled = qtrue;
+			now = Sys_Microseconds();
+		}
 		if ( now >= target )
 			break;
 		timeout = target - now > chunkUs ? chunkUs : (int)(target - now);
 		start = now;
-#ifdef _WIN32
 		Sys_SleepUs( timeout );
-#else
-		pollNet( timeout );
-		polled = qtrue;
-#endif
 		now = Sys_Microseconds();
 		// Measure the final sleep. Whole-ms chunks can be very accurate
 		// even when the OS rounds a short fractional timeout up.
