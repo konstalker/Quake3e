@@ -30,6 +30,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../game/bg_public.h"
 #include "snd_public.h"
 #include "keys.h"
+#include "cl_snapshot_clock.h"
 
 #ifdef USE_CURL
 #include "cl_curl.h"
@@ -66,6 +67,12 @@ typedef struct {
 											// making the snapshot current
 } clSnapshot_t;
 
+// Engine-private decoded payload. The VM still receives snapshot_t by copy.
+// Deltas can refer to entities beyond the VM's MAX_ENTITIES_IN_SNAPSHOT.
+typedef struct {
+	clSnapshot_t snap;
+	entityState_t entities[MAX_GENTITIES];
+} clSnapshotPayload_t;
 
 
 /*
@@ -87,6 +94,11 @@ typedef struct {
 // cgame's CMD_BACKUP and the packet format are independent of this ring.
 #define CL_CMD_BACKUP		1024
 #define CL_CMD_MASK			(CL_CMD_BACKUP - 1)
+
+// Acknowledging a command no longer means cgame has had a chance to read it.
+// Keep extra client-side history without changing the protocol's send window.
+#define CL_SERVER_COMMANDS (4 * MAX_RELIABLE_COMMANDS)
+#define CL_SERVER_COMMAND_MASK (CL_SERVER_COMMANDS - 1)
 
 typedef struct {
 	qboolean	running;
@@ -140,9 +152,8 @@ typedef struct {
 	qboolean	mlooking;
 } clKeys_t;
 
-// the parseEntities array must be large enough to hold PACKET_BACKUP frames of
-// entities, so that when a delta compressed message arives from the server
-// it can be un-deltad from the original 
+// Legacy entity-age limits for delta and cgame lookups, and the size of
+// the compatibility ring for re-recording a demo during playback.
 #define	MAX_PARSE_ENTITIES	( PACKET_BACKUP * MAX_SNAPSHOT_ENTITIES )
 
 extern int g_console_field_width;
@@ -152,6 +163,9 @@ typedef struct {
 									// to disconnect, preventing debugging breaks from
 									// causing immediate disconnects on continue
 	clSnapshot_t	snap;			// latest received from server
+	clSnapshotClock_t snapshotClock;
+
+	qboolean	workerBaselinesValid;	// cleared with this gamestate, set only by the decoder
 
 	int			serverTime;			// may be paused during play
 	int			oldServerTime;		// to prevent time from flowing bakcwards
@@ -165,7 +179,7 @@ typedef struct {
 	gameState_t	gameState;			// configstrings
 	char		mapname[MAX_QPATH];	// extracted from CS_SERVERINFO
 
-	int			parseEntitiesNum;	// index (not anded off) into cl_parse_entities[]
+	int			parseEntitiesNum;	// total entities in published snapshots (unmasked)
 
 	clCmdTiming_t cmdTiming;
 
@@ -192,13 +206,25 @@ typedef struct {
 	clKeys_t	keys;
 	clMouse_t	mouse;
 	usercmd_t	cmds[CL_CMD_BACKUP];
-	clSnapshot_t	snapshots[PACKET_BACKUP];
+	const clSnapshotPayload_t *snapshotHistory[PACKET_BACKUP];
+	clSnapshot_t	snapshots[PACKET_BACKUP];	// ping and demo writer metadata, not delta bases
 
 	entityState_t	entityBaselines[MAX_GENTITIES];	// for delta compression when not in previous frame
 
-	entityState_t	parseEntities[MAX_PARSE_ENTITIES];
+	entityState_t	parseEntities[MAX_PARSE_ENTITIES];	// populated only during demo playback
 
 	byte			baselineUsed[MAX_GENTITIES];
+
+	// One concurrent draw (both eyes) uses these heads and a pinned snapshot history.
+	struct {
+		qboolean active;
+		unsigned traceOptions;
+		int cmdNumber;
+		clCmdTiming_t cmdTiming;
+		usercmd_t cmds[CL_CMD_BACKUP];
+		clSnapshot_t snap;
+		const clSnapshotPayload_t *const *snapshotHistory;
+	} draw;
 } clientActive_t;
 
 extern	clientActive_t		cl;
@@ -223,7 +249,9 @@ typedef struct {
 
 	int			clientNum;
 	int			lastPacketSentTime;			// for retransmits during connection
-	int			lastPacketTime;				// for timeouts
+	int			lastPacketTime;				// Sys_Milliseconds, for timeouts
+	qboolean	backendNetwork;				// socket ownership, changed by main under the engine lock
+	int			pendingPackets;				// ordered main-thread work, reset on disconnect
 
 	netadr_t	serverAddress;
 	int			connectTime;				// for connection retransmits
@@ -249,8 +277,8 @@ typedef struct {
 	// reliable messages received from server
 	int			serverCommandSequence;
 	int			lastExecutedServerCommand;		// last server command grabbed or executed with CL_GetServerCommand
-	char		serverCommands[MAX_RELIABLE_COMMANDS][MAX_STRING_CHARS];
-	qboolean	serverCommandsIgnore[MAX_RELIABLE_COMMANDS];
+	char		serverCommands[CL_SERVER_COMMANDS][MAX_STRING_CHARS];
+	qboolean	serverCommandsIgnore[CL_SERVER_COMMANDS];
 
 	// file transfer from server
 	fileHandle_t download;
@@ -547,7 +575,30 @@ void Field_BigDraw( field_t *edit, int x, int y, int width, qboolean showCursor,
 extern int cl_connectedToPureServer;
 extern int cl_connectedToCheatServer;
 
-void CL_ParseServerMessage( msg_t *msg );
+typedef enum { CL_PARSE_DONE, CL_PARSE_MAIN, CL_PARSE_STALE } clParseResult_t;
+clParseResult_t CL_ParseServerMessage( msg_t *msg, qboolean backend );
+clParseResult_t CL_ParseServerCommands( msg_t *msg, qboolean backend );
+
+// Under the engine lock: reset immediately before wiping cl; pin/unpin on
+// the screen owner around one draw tick, including both stereo eyes.
+void CL_ResetSnapshotHistory( void );
+void CL_PinSnapshotHistory( void );
+void CL_UnpinSnapshotHistory( void );
+static ID_INLINE qboolean CL_SnapshotInWindow( const clSnapshot_t *snap ) {
+	return (unsigned)cl.snap.messageNum - snap->messageNum < PACKET_BACKUP &&
+		(unsigned)cl.parseEntitiesNum - snap->parseEntitiesNum < MAX_PARSE_ENTITIES;
+}
+
+// Borrowed: pinned payloads are valid until unpin, live payloads only under
+// the engine lock and until the next publication/reset.
+static ID_INLINE const clSnapshotPayload_t *CL_GetSnapshotPayload( int snapshotNumber, qboolean pinned ) {
+	const clSnapshotPayload_t *const *history = pinned ? cl.draw.snapshotHistory : cl.snapshotHistory;
+	const clSnapshotPayload_t *payload = history ? history[snapshotNumber & PACKET_MASK] : NULL;
+	if ( !payload || payload->snap.messageNum != snapshotNumber ||
+		(!pinned && !CL_SnapshotInWindow( &payload->snap )) )
+		return NULL;
+	return payload;
+}
 
 //====================================================================
 
@@ -660,12 +711,24 @@ void	CL_SaveJPG( const char *filename, int quality, int image_width, int image_h
 void	CL_LoadJPG( const char *filename, unsigned char **pic, int *width, int *height );
 
 
+// cl_render.c
+void CL_InitRenderQueue( void );
+void CL_ShutdownRenderQueue( void );
+void CL_BeginRenderTick( void );
+qboolean CL_RenderMinimized( void );
+int CL_RenderMilliseconds( void );
+void CL_RenderPresentMode( const char *value );
+void CL_RenderDisableBloom( void );
+void SCR_AbortScreen( void );
+qboolean CIN_HasVideos( void );
+
 // base backend functions
 void	HandleEvents( void );
 
 // platform-specific
 void	GLimp_InitGamma(glconfig_t *config);
 void	GLimp_SetGamma(unsigned char red[256], unsigned char green[256], unsigned char blue[256]);
+qboolean GLimp_SetCurrent( qboolean bind );
 
 // OpenGL
 #ifdef USE_OPENGL_API

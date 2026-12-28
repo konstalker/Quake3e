@@ -222,6 +222,16 @@ Cbuf_ExecuteText
 */
 void Cbuf_ExecuteText( cbufExec_t exec_when, const char *text )
 {
+#ifndef DEDICATED
+	// A listen-server VM may request EXEC_NOW from SV_Frame. Run those
+	// commands on the main thread, which owns graphics and VM lifecycle.
+	if ( exec_when == EXEC_NOW && Com_OnPhysicsThread() ) {
+		cmd_wait = 0;
+		if ( text && *text )
+			Cbuf_InsertText( text );
+		return;
+	}
+#endif
 	switch (exec_when)
 	{
 	case EXEC_NOW:
@@ -261,6 +271,9 @@ void Cbuf_Execute( void )
 	// console commands can touch any engine subsystem; serialize
 	// against the physics thread (recursive, callers may hold it)
 	Com_LockEngine();
+#ifndef DEDICATED
+	Com_CheckWorkerError();
+#endif
 
 	if ( cmd_wait > 0 ) {
 		// delay command buffer execution
@@ -472,13 +485,24 @@ typedef struct cmd_function_s
 	char					*name;
 	xcommand_t				function;
 	completionFunc_t	complete;
+#ifndef DEDICATED
+	qboolean		renderer;
+#endif
 } cmd_function_t;
 
 
-static	int			cmd_argc;
-static	char		*cmd_argv[MAX_STRING_TOKENS];		// points into cmd_tokenized
-static	char		cmd_tokenized[BIG_INFO_STRING+MAX_STRING_TOKENS];	// will have 0 bytes inserted
-static	char		cmd_cmd[BIG_INFO_STRING]; // the original command we received (no token processing)
+#if defined(_MSC_VER)
+#define CMD_TLS __declspec(thread)
+#else
+#define CMD_TLS __thread
+#endif
+
+// A server packet can tokenize another command between cgame's GETSERVERCOMMAND
+// and its ARGC/ARGV/ARGS traps. Keep token state, not the command buffer, private.
+static CMD_TLS int		cmd_argc;
+static CMD_TLS char		*cmd_argv[MAX_STRING_TOKENS]; // points into cmd_tokenized
+static CMD_TLS char		cmd_tokenized[BIG_INFO_STRING+MAX_STRING_TOKENS];
+static CMD_TLS char		cmd_cmd[BIG_INFO_STRING]; // original unparsed command
 
 static	cmd_function_t	*cmd_functions;		// possible commands to execute
 
@@ -537,7 +561,8 @@ Returns a single string containing argv(arg) to argv(argc()-1)
 ============
 */
 char *Cmd_ArgsFrom( int arg ) {
-	static char cmd_args[BIG_INFO_STRING], *s;
+	static CMD_TLS char cmd_args[BIG_INFO_STRING];
+	char *s;
 	int i;
 
 	s = cmd_args;
@@ -783,10 +808,21 @@ void Cmd_AddCommand( const char *cmd_name, xcommand_t function ) {
 	cmd->name = CopyString( cmd_name );
 	cmd->function = function;
 	cmd->complete = NULL;
+#ifndef DEDICATED
+	cmd->renderer = qfalse;
+#endif
 	cmd->next = cmd_functions;
 	cmd_functions = cmd;
 }
 
+#ifndef DEDICATED
+void Cmd_AddRendererCommand( const char *name, xcommand_t function ) {
+	cmd_function_t *previous = cmd_functions;
+	Cmd_AddCommand( name, function );
+	if ( cmd_functions != previous )
+		cmd_functions->renderer = qtrue;
+}
+#endif
 
 /*
 ============
@@ -927,6 +963,15 @@ A complete command line has been parsed, so try to execute it
 void Cmd_ExecuteString( const char *text ) {
 	cmd_function_t *cmd, **prev;
 
+#ifndef DEDICATED
+	// Loopback rcon can reach here directly, bypassing the worker's deferred
+	// EXEC_NOW path. Do not let it dispatch into cgame or replace the world.
+	if ( Com_OnPhysicsThread() ) {
+		Com_Printf( "Cannot execute an immediate console command on the physics thread; use the local console.\n" );
+		return;
+	}
+#endif
+
 	// execute the command line
 	Cmd_TokenizeString( text );
 	if ( !Cmd_Argc() ) {
@@ -948,6 +993,11 @@ void Cmd_ExecuteString( const char *text ) {
 				// let the cgame or game handle it
 				break;
 			} else {
+#ifndef DEDICATED
+				// Screenshots, shader reloads, etc. need the context on main.
+				if ( cmd->renderer )
+					CL_ForceSyncFrame();
+#endif
 				cmd->function();
 			}
 			return;

@@ -41,17 +41,8 @@ void SetPlaneSignbits( cplane_t *out ) {
 }
 #endif //BSPC
 
-// to allow boxes to be treated as brush models, we allocate
-// some extra indexes along with those needed by the map
-#define	BOX_BRUSHES		1
-#define	BOX_SIDES		6
-#define	BOX_LEAFS		2
-#define	BOX_PLANES		12
-
-#define	LL(x) x=LittleLong(x)
-
-
 clipMap_t	cm;
+uint64_t	cm_mapGeneration = 1;
 int			c_pointcontents;
 int			c_traces, c_brush_traces, c_patch_traces;
 
@@ -60,18 +51,48 @@ static byte *cmod_base;
 
 #ifndef BSPC
 cvar_t		*cm_noAreas;
-cvar_t		*cm_noCurves;
-cvar_t		*cm_playerCurveClip;
+static cvar_t *cm_noCurves;
+static cvar_t *cm_playerCurveClip;
+static cvar_t *cm_debugSurfaceUpdate;
 #endif
 
-static cmodel_t box_model;
-static cplane_t *box_planes;
-static cbrush_t *box_brush;
+static CM_THREAD_LOCAL cmBoxHull_t cm_threadBox;
+static CM_THREAD_LOCAL uint64_t cm_threadBoxGeneration;
 
 
+unsigned CM_GetTraceOptions( void ) {
+	unsigned options = 0;
+#ifndef BSPC
+	if ( !cm_noCurves || !cm_noCurves->integer ) {
+		options |= CM_TRACE_CURVES;
+	}
+	if ( !cm_playerCurveClip || cm_playerCurveClip->integer ) {
+		options |= CM_TRACE_POINT_CURVES;
+	}
+	if ( cm_debugSurfaceUpdate && cm_debugSurfaceUpdate->integer ) {
+		options |= CM_TRACE_DEBUG_FACETS;
+	}
+#else
+	options = CM_TRACE_CURVES | CM_TRACE_POINT_CURVES;
+#endif
+	return options;
+}
 
-static void	CM_InitBoxHull (void);
-void	CM_FloodAreaConnections (void);
+
+static int CM_TakeTraceStat( int *counter ) {
+#if defined(_MSC_VER)
+	return _InterlockedExchange( (volatile long *)counter, 0 );
+#else
+	return __atomic_exchange_n( counter, 0, __ATOMIC_RELAXED );
+#endif
+}
+
+void CM_TakeTraceStats( int *traces, int *brushTraces, int *patchTraces, int *pointContents ) {
+	*traces = CM_TakeTraceStat( &c_traces );
+	*brushTraces = CM_TakeTraceStat( &c_brush_traces );
+	*patchTraces = CM_TakeTraceStat( &c_patch_traces );
+	*pointContents = CM_TakeTraceStat( &c_pointcontents );
+}
 
 
 /*
@@ -267,7 +288,7 @@ static void CMod_LoadBrushes( const lump_t *l ) {
 
 	count = l->filelen / sizeof(*in);
 
-	cm.brushes = Hunk_Alloc( ( BOX_BRUSHES + count ) * sizeof( *cm.brushes ), h_current );
+	cm.brushes = Hunk_Alloc( count * sizeof( *cm.brushes ), h_current );
 	cm.numBrushes = count;
 
 	out = cm.brushes;
@@ -314,7 +335,7 @@ static void CMod_LoadLeafs( const lump_t *l )
 	if ( count < 1 )
 		Com_Error( ERR_DROP, "%s: map with no leafs", __func__ );
 
-	cm.leafs = Hunk_Alloc( ( BOX_LEAFS + count ) * sizeof( *cm.leafs ), h_current );
+	cm.leafs = Hunk_Alloc( count * sizeof( *cm.leafs ), h_current );
 	cm.numLeafs = count;
 
 	out = cm.leafs;
@@ -376,7 +397,7 @@ static void CMod_LoadPlanes( const lump_t *l )
 	if ( count < 1 )
 		Com_Error( ERR_DROP, "%s: map with no planes", __func__ );
 
-	cm.planes = Hunk_Alloc( ( BOX_PLANES + count ) * sizeof( *cm.planes ), h_current );
+	cm.planes = Hunk_Alloc( count * sizeof( *cm.planes ), h_current );
 	cm.numPlanes = count;
 
 	out = cm.planes;
@@ -416,7 +437,7 @@ static void CMod_LoadLeafBrushes( const lump_t *l )
 
 	count = l->filelen / sizeof(*in);
 
-	cm.leafbrushes = Hunk_Alloc( (count + BOX_BRUSHES) * sizeof( *cm.leafbrushes ), h_current );
+	cm.leafbrushes = Hunk_Alloc( count * sizeof( *cm.leafbrushes ), h_current );
 	cm.numLeafBrushes = count;
 
 	out = cm.leafbrushes;
@@ -485,7 +506,7 @@ static void CMod_LoadBrushSides( const lump_t *l )
 	}
 	count = l->filelen / sizeof(*in);
 
-	cm.brushsides = Hunk_Alloc( ( BOX_SIDES + count ) * sizeof( *cm.brushsides ), h_current );
+	cm.brushsides = Hunk_Alloc( count * sizeof( *cm.brushsides ), h_current );
 	cm.numBrushSides = count;
 
 	out = cm.brushsides;
@@ -706,6 +727,7 @@ void *CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	Cvar_SetDescription( cm_noCurves, "Do not collide against curves." );
 	cm_playerCurveClip = Cvar_Get( "cm_playerCurveClip", "1", CVAR_ARCHIVE_ND | CVAR_CHEAT );
 	Cvar_SetDescription( cm_playerCurveClip, "Collide player against curves." );
+	cm_debugSurfaceUpdate = Cvar_Get( "r_debugSurfaceUpdate", "1", 0 );
 #endif
 
 	Com_DPrintf( "%s( '%s', %i )\n", __func__, name, clientload );
@@ -790,8 +812,6 @@ void *CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	// check for cycles so we don't overflow stack
 	CM_ValidateTree();
 
-	CM_InitBoxHull();
-
 	CM_FloodAreaConnections();
 
 	// allow this to be cached if it is loaded by the server
@@ -810,7 +830,18 @@ CM_ClearMap
 */
 void CM_ClearMap( void ) {
 	Com_Memset( &cm, 0, sizeof( cm ) );
+	cmod_base = NULL;
+	++cm_mapGeneration;
 	CM_ClearLevelPatches();
+}
+
+
+static cmBoxHull_t *CM_ThreadBox( void ) {
+	if ( cm_threadBoxGeneration != cm_mapGeneration ) {
+		CM_InitBoxHull( &cm_threadBox );
+		cm_threadBoxGeneration = cm_mapGeneration;
+	}
+	return &cm_threadBox;
 }
 
 
@@ -819,15 +850,15 @@ void CM_ClearMap( void ) {
 CM_ClipHandleToModel
 ==================
 */
-cmodel_t *CM_ClipHandleToModel( clipHandle_t handle ) {
+const cmodel_t *CM_ClipHandleToModel( clipHandle_t handle ) {
 	if ( handle < 0 ) {
 		Com_Error( ERR_DROP, "CM_ClipHandleToModel: bad handle %i", handle );
 	}
 	if ( handle < cm.numSubModels ) {
 		return &cm.cmodels[handle];
 	}
-	if ( handle == BOX_MODEL_HANDLE ) {
-		return &box_model;
+	if ( handle == BOX_MODEL_HANDLE || handle == CAPSULE_MODEL_HANDLE ) {
+		return &CM_ThreadBox()->model;
 	}
 	if ( handle < MAX_SUBMODELS ) {
 		Com_Error( ERR_DROP, "CM_ClipHandleToModel: bad handle %i < %i < %i", 
@@ -889,46 +920,30 @@ int CM_LeafArea( int leafnum ) {
 ===================
 CM_InitBoxHull
 
-Set up the planes and nodes so that the six floats of a bounding box
-can just be stored out and get a proper clipping hull structure.
+Keep the six axial sides of the original temporary brush, but don't
+append them to the shared BSP arrays.
 ===================
 */
-static void CM_InitBoxHull( void )
-{
-	int			i;
-	int			side;
-	cplane_t	*p;
-	cbrushside_t	*s;
+void CM_InitBoxHull( cmBoxHull_t *hull ) {
+	int i;
+	cplane_t *p;
 
-	box_planes = &cm.planes[cm.numPlanes];
+	Com_Memset( hull, 0, sizeof( *hull ) );
+	hull->model.tempBrush = &hull->brush;
+	hull->brush.numsides = ARRAY_LEN( hull->sides );
+	hull->brush.sides = hull->sides;
+	hull->brush.contents = CONTENTS_BODY;
 
-	box_brush = &cm.brushes[cm.numBrushes];
-	box_brush->numsides = 6;
-	box_brush->sides = cm.brushsides + cm.numBrushSides;
-	box_brush->contents = CONTENTS_BODY;
+	for ( i = 0; i < ARRAY_LEN( hull->sides ); i++ ) {
+		hull->sides[i].plane = &hull->planes[i * 2 + (i & 1)];
 
-	box_model.leaf.numLeafBrushes = 1;
-//	box_model.leaf.firstLeafBrush = cm.numBrushes;
-	box_model.leaf.firstLeafBrush = cm.numLeafBrushes;
-	cm.leafbrushes[cm.numLeafBrushes] = cm.numBrushes;
-
-	for ( i = 0; i < 6; i++ )
-	{
-		side = i & 1;
-
-		// brush sides
-		s = &cm.brushsides[cm.numBrushSides + i];
-		s->plane = cm.planes + ( cm.numPlanes + i * 2 + side );
-		s->surfaceFlags = 0;
-
-		// planes
-		p = &box_planes[i * 2];
+		p = &hull->planes[i * 2];
 		p->type = i >> 1;
 		p->signbits = 0;
 		VectorClear( p->normal );
 		p->normal[i >> 1] = 1;
 
-		p = &box_planes[i * 2 + 1];
+		p = &hull->planes[i * 2 + 1];
 		p->type = 3 + ( i >> 1 );
 		p->signbits = 0;
 		VectorClear( p->normal );
@@ -943,37 +958,36 @@ static void CM_InitBoxHull( void )
 ===================
 CM_TempBoxModel
 
-To keep everything totally uniform, bounding boxes are turned into small
-BSP trees instead of being compared directly.
-Capsules are handled differently though.
+A temporary handle keeps bounds and an axial brush on the calling thread.
+Capsule traces use the bounds; brush-based queries use the axial hull.
 ===================
 */
+void CM_SetBoxHullBounds( cmBoxHull_t *hull, const vec3_t mins, const vec3_t maxs ) {
+	cplane_t *planes = hull->planes;
+
+	VectorCopy( mins, hull->model.mins );
+	VectorCopy( maxs, hull->model.maxs );
+
+	planes[0].dist = maxs[0];
+	planes[1].dist = -maxs[0];
+	planes[2].dist = mins[0];
+	planes[3].dist = -mins[0];
+	planes[4].dist = maxs[1];
+	planes[5].dist = -maxs[1];
+	planes[6].dist = mins[1];
+	planes[7].dist = -mins[1];
+	planes[8].dist = maxs[2];
+	planes[9].dist = -maxs[2];
+	planes[10].dist = mins[2];
+	planes[11].dist = -mins[2];
+
+	VectorCopy( mins, hull->brush.bounds[0] );
+	VectorCopy( maxs, hull->brush.bounds[1] );
+}
+
 clipHandle_t CM_TempBoxModel( const vec3_t mins, const vec3_t maxs, int capsule ) {
-
-	VectorCopy( mins, box_model.mins );
-	VectorCopy( maxs, box_model.maxs );
-
-	if ( capsule ) {
-		return CAPSULE_MODEL_HANDLE;
-	}
-
-	box_planes[0].dist = maxs[0];
-	box_planes[1].dist = -maxs[0];
-	box_planes[2].dist = mins[0];
-	box_planes[3].dist = -mins[0];
-	box_planes[4].dist = maxs[1];
-	box_planes[5].dist = -maxs[1];
-	box_planes[6].dist = mins[1];
-	box_planes[7].dist = -mins[1];
-	box_planes[8].dist = maxs[2];
-	box_planes[9].dist = -maxs[2];
-	box_planes[10].dist = mins[2];
-	box_planes[11].dist = -mins[2];
-
-	VectorCopy( mins, box_brush->bounds[0] );
-	VectorCopy( maxs, box_brush->bounds[1] );
-
-	return BOX_MODEL_HANDLE;
+	CM_SetBoxHullBounds( CM_ThreadBox(), mins, maxs );
+	return capsule ? CAPSULE_MODEL_HANDLE : BOX_MODEL_HANDLE;
 }
 
 
@@ -983,7 +997,7 @@ CM_ModelBounds
 ===================
 */
 void CM_ModelBounds( clipHandle_t model, vec3_t mins, vec3_t maxs ) {
-	cmodel_t *cmod;
+	const cmodel_t *cmod;
 
 	cmod = CM_ClipHandleToModel( model );
 	VectorCopy( cmod->mins, mins );

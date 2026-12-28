@@ -52,139 +52,106 @@ MESSAGE PARSING
 =========================================================================
 */
 
-/*
-==================
-CL_DeltaEntity
+// Live history + one draw's history + a worker result and its base across a
+// reset + a main-thread result. The main-thread base is already in history.
+// This storage outlives cl: reset drops live refs, not a decoder's or draw's.
+static clSnapshotPayload_t snapshotPool[2 * PACKET_BACKUP + 3];
+static unsigned snapshotRefs[ARRAY_LEN( snapshotPool )];
+static const clSnapshotPayload_t *drawSnapshotHistory[PACKET_BACKUP];
+static uint64_t snapshotGeneration;
 
-Parses deltas from the given base and adds the resulting entity
-to the current frame
-==================
-*/
-static void CL_DeltaEntity( msg_t *msg, clSnapshot_t *frame, int newnum, const entityState_t *old, qboolean unchanged) {
-	entityState_t	*state;
-
-	// save the parsed entity state into the big circular buffer so
-	// it can be used as the source for a later delta
-	state = &cl.parseEntities[cl.parseEntitiesNum & (MAX_PARSE_ENTITIES-1)];
-
-	if ( unchanged ) {
-		*state = *old;
-	} else {
-		MSG_ReadDeltaEntity( msg, old, state, newnum );
+// Refcounts and the live index are changed only under the engine lock.
+static clSnapshotPayload_t *CL_ReserveSnapshotBlock( void ) {
+	int i;
+	for ( i = 0; i < ARRAY_LEN( snapshotRefs ); i++ ) {
+		if ( !snapshotRefs[i] ) {
+			snapshotRefs[i] = 1;
+			return &snapshotPool[i];
+		}
 	}
-
-	if ( state->number == (MAX_GENTITIES-1) ) {
-		return;		// entity was delta removed
-	}
-	cl.parseEntitiesNum++;
-	frame->numEntities++;
+	Com_Error( ERR_FATAL, "CL_ReserveSnapshotBlock: snapshot pool exhausted" );
 }
 
+static void CL_ClearSnapshotSlot( const clSnapshotPayload_t **slot ) {
+	if ( *slot ) {
+		--snapshotRefs[*slot - snapshotPool];
+		*slot = NULL;
+	}
+}
 
-/*
-==================
-CL_ParsePacketEntities
-==================
-*/
-static void CL_ParsePacketEntities( msg_t *msg, const clSnapshot_t *oldframe, clSnapshot_t *newframe ) {
-	const entityState_t	*oldstate;
-	int	newnum;
-	int	oldindex, oldnum;
+void CL_ResetSnapshotHistory( void ) {
+	int i;
+	++snapshotGeneration;
+	for ( i = 0; i < PACKET_BACKUP; i++ )
+		CL_ClearSnapshotSlot( &cl.snapshotHistory[i] );
+}
 
-	newframe->parseEntitiesNum = cl.parseEntitiesNum;
-	newframe->numEntities = 0;
-
-	// delta from the entities present in oldframe
-	oldindex = 0;
-	oldstate = NULL;
-	if ( !oldframe ) {
-		oldnum = MAX_GENTITIES+1;
-	} else {
-		if ( oldindex >= oldframe->numEntities ) {
-			oldnum = MAX_GENTITIES+1;
-		} else {
-			oldstate = &cl.parseEntities[
-				(oldframe->parseEntitiesNum + oldindex) & (MAX_PARSE_ENTITIES-1)];
-			oldnum = oldstate->number;
+void CL_PinSnapshotHistory( void ) {
+	int i;
+	for ( i = 0; i < PACKET_BACKUP; i++ ) {
+		const clSnapshotPayload_t *payload = cl.snapshotHistory[i];
+		if ( payload && CL_SnapshotInWindow( &payload->snap ) ) {
+			++snapshotRefs[payload - snapshotPool];
+			drawSnapshotHistory[i] = payload;
 		}
 	}
+	cl.draw.snapshotHistory = drawSnapshotHistory;
+}
 
-	while ( 1 ) {
-		// read the entity index number
-		newnum = MSG_ReadEntitynum( msg );
+void CL_UnpinSnapshotHistory( void ) {
+	int i;
+	cl.draw.snapshotHistory = NULL;
+	for ( i = 0; i < PACKET_BACKUP; i++ )
+		CL_ClearSnapshotSlot( &drawSnapshotHistory[i] );
+}
 
-		if ( newnum < 0 ) {
-			Com_Error( ERR_DROP, "CL_ParsePacketEntities: end of message" );
+// The result is private and the base (if any) pinned. Do not touch live
+// client state here: even a decode error may belong to a retired gamestate.
+static const char *CL_ReadSnapshotDelta( msg_t *msg, clSnapshotPayload_t *result, const clSnapshotPayload_t *base,
+	const entityState_t *baselines, int showNet ) {
+	clSnapshot_t *frame = &result->snap;
+	int index = 0, previousCount = base ? base->snap.numEntities : 0;
+	if ( showNet >= 2 )
+		Com_Printf( "%3i:playerstate\n", msg->readcount - 1 );
+	if ( !MSG_ReadDeltaPlayerstate( msg, base ? &base->snap.ps : NULL, &frame->ps, showNet ) )
+		return "invalid playerState field count";
+	if ( showNet >= 2 )
+		Com_Printf( "%3i:packet entities\n", msg->readcount - 1 );
+
+	for ( ;; ) {
+		const entityState_t *from;
+		entityState_t *to;
+		int number = MSG_ReadEntitynum( msg );
+		if ( number < 0 )
+			return "end of message";
+
+		// Merge the sorted delta stream with the previous snapshot. The
+		// end marker also copies all remaining unchanged entities.
+		while ( index < previousCount && base->entities[index].number < number ) {
+			if ( frame->numEntities >= MAX_GENTITIES )
+				return "too many entities";
+			if ( showNet == 3 )
+				Com_Printf( "%3i:  unchanged: %i\n", msg->readcount, base->entities[index].number );
+			result->entities[frame->numEntities++] = base->entities[index++];
 		}
-
-		if ( newnum == (MAX_GENTITIES-1) ) {
-			break;
-		}
-
-		while ( oldnum < newnum ) {
-			// one or more entities from the old packet are unchanged
-			if ( cl_shownet->integer == 3 ) {
-				Com_Printf ("%3i:  unchanged: %i\n", msg->readcount, oldnum);
-			}
-			CL_DeltaEntity( msg, newframe, oldnum, oldstate, qtrue );
-
-			oldindex++;
-
-			if ( oldindex >= oldframe->numEntities ) {
-				oldnum = MAX_GENTITIES+1;
-			} else {
-				oldstate = &cl.parseEntities[
-					(oldframe->parseEntitiesNum + oldindex) & (MAX_PARSE_ENTITIES-1)];
-				oldnum = oldstate->number;
-			}
-		}
-		if (oldnum == newnum) {
-			// delta from previous state
-			if ( cl_shownet->integer == 3 ) {
-				Com_Printf ("%3i:  delta: %i\n", msg->readcount, newnum);
-			}
-			CL_DeltaEntity( msg, newframe, newnum, oldstate, qfalse );
-
-			oldindex++;
-
-			if ( oldindex >= oldframe->numEntities ) {
-				oldnum = MAX_GENTITIES+1;
-			} else {
-				oldstate = &cl.parseEntities[
-					(oldframe->parseEntitiesNum + oldindex) & (MAX_PARSE_ENTITIES-1)];
-				oldnum = oldstate->number;
-			}
-			continue;
-		}
-
-		if ( oldnum > newnum ) {
-			// delta from baseline
-			if ( cl_shownet->integer == 3 ) {
-				Com_Printf ("%3i:  baseline: %i\n", msg->readcount, newnum);
-			}
-			CL_DeltaEntity( msg, newframe, newnum, &cl.entityBaselines[newnum], qfalse );
-			continue;
-		}
-
-	}
-
-	// any remaining entities in the old frame are copied over
-	while ( oldnum != MAX_GENTITIES+1 ) {
-		// one or more entities from the old packet are unchanged
-		if ( cl_shownet->integer == 3 ) {
-			Com_Printf ("%3i:  unchanged: %i\n", msg->readcount, oldnum);
-		}
-		CL_DeltaEntity( msg, newframe, oldnum, oldstate, qtrue );
-
-		oldindex++;
-
-		if ( oldindex >= oldframe->numEntities ) {
-			oldnum = MAX_GENTITIES+1;
+		if ( number == MAX_GENTITIES - 1 )
+			return NULL;
+		if ( frame->numEntities >= MAX_GENTITIES )
+			return "too many entities";
+		if ( index < previousCount && base->entities[index].number == number ) {
+			from = &base->entities[index++];
+			if ( showNet == 3 )
+				Com_Printf( "%3i:  delta: %i\n", msg->readcount, number );
 		} else {
-			oldstate = &cl.parseEntities[
-				(oldframe->parseEntitiesNum + oldindex) & (MAX_PARSE_ENTITIES-1)];
-			oldnum = oldstate->number;
+			from = &baselines[number];
+			if ( showNet == 3 )
+				Com_Printf( "%3i:  baseline: %i\n", msg->readcount, number );
 		}
+		to = &result->entities[frame->numEntities];
+		if ( !MSG_ReadDeltaEntity( msg, from, to, number, showNet ) )
+			return "invalid entityState field count";
+		if ( to->number != MAX_GENTITIES - 1 )
+			frame->numEntities++;
 	}
 }
 
@@ -193,140 +160,128 @@ static void CL_ParsePacketEntities( msg_t *msg, const clSnapshot_t *oldframe, cl
 ================
 CL_ParseSnapshot
 
-If the snapshot is parsed properly, it will be copied to
-cl.snap and saved in cl.snapshots[].  If the snapshot is invalid
-for any reason, no changes to the state will be made at all.
+Publish the decoded payload and update the compatibility metadata only if
+its delta is valid and still belongs to the current gamestate.
 ================
 */
-static void CL_ParseSnapshot( msg_t *msg ) {
-	const clSnapshot_t *old;
-	clSnapshot_t	newSnap;
-	int			deltaNum;
-	int			oldMessageNum;
-	int			i, n, packetNum;
+static qboolean CL_ParseSnapshot( msg_t *msg, qboolean backend ) {
+	static entityState_t workerBaselines[MAX_GENTITIES];
+	clSnapshotPayload_t *result;
+	const clSnapshotPayload_t *base = NULL;
+	clSnapshot_t header = {0}, *frame;
+	const char *error;
+	qboolean stale = qfalse;
+	int showNet = cl_shownet->integer;
+	int delta, i, advance, slot;
 
-	// get the reliable sequence acknowledge number
-	// NOTE: now sent with all server to client messages
-	//clc.reliableAcknowledge = MSG_ReadLong( msg );
+	// Any server commands preceding svc_snapshot have been read already.
+	header.serverCommandNum = clc.serverCommandSequence;
+	header.serverTime = MSG_ReadLong( msg );
+	header.receivedTime = msg->receivedTime ? msg->receivedTime : Sys_Milliseconds();
+	header.messageNum = clc.serverMessageSequence;
+	delta = MSG_ReadByte( msg );
+	header.deltaNum = delta ? header.messageNum - delta : -1;
+	header.snapFlags = MSG_ReadByte( msg );
 
-	// read in the new snapshot to a temporary buffer
-	// we will only copy to cl.snap if it is valid
-	Com_Memset (&newSnap, 0, sizeof(newSnap));
+	header.areabytes = MSG_ReadByte( msg );
+	if ( (unsigned)header.areabytes > sizeof( header.areamask ) )
+		Com_Error( ERR_DROP, "CL_ParseSnapshot: Invalid size %d for areamask", header.areabytes );
+	MSG_ReadData( msg, header.areamask, header.areabytes );
 
-	// we will have read any new server commands in this
-	// message before we got to svc_snapshot
-	newSnap.serverCommandNum = clc.serverCommandSequence;
-
-	newSnap.serverTime = MSG_ReadLong( msg );
-	newSnap.receivedTime = msg->receivedTime ? msg->receivedTime : Sys_Milliseconds();
-
-	// if we were just unpaused, we can only *now* really let the
-	// change come into effect or the client hangs.
-	cl_paused->modified = qfalse;
-
-	newSnap.messageNum = clc.serverMessageSequence;
-
-	deltaNum = MSG_ReadByte( msg );
-	if ( !deltaNum ) {
-		newSnap.deltaNum = -1;
+	// Without a valid base, consume the delta but don't publish it. The
+	// outgoing packet will request a full snapshot as before.
+	if ( header.deltaNum <= 0 ) {
+		header.valid = qtrue;
 	} else {
-		newSnap.deltaNum = newSnap.messageNum - deltaNum;
-	}
-	newSnap.snapFlags = MSG_ReadByte( msg );
-
-	// If the frame is delta compressed from data that we
-	// no longer have available, we must suck up the rest of
-	// the frame, but not use it, then ask for a non-compressed
-	// message
-	if ( newSnap.deltaNum <= 0 ) {
-		newSnap.valid = qtrue;		// uncompressed frame
-		old = NULL;
-		clc.demowaiting = qfalse;	// we can start recording now
-	} else {
-		old = &cl.snapshots[newSnap.deltaNum & PACKET_MASK];
-		if ( !old->valid ) {
-			// should never happen
-			Com_Printf ("Delta from invalid frame (not supposed to happen!).\n");
-		} else if ( old->messageNum != newSnap.deltaNum ) {
-			// The frame that the server did the delta from
-			// is too old, so we can't reconstruct it properly.
-			Com_Printf ("Delta frame too old.\n");
-		} else if ( cl.parseEntitiesNum - old->parseEntitiesNum > MAX_PARSE_ENTITIES - MAX_SNAPSHOT_ENTITIES ) {
-			Com_Printf ("Delta parseEntitiesNum too old.\n");
+		const clSnapshotPayload_t *old = cl.snapshotHistory[header.deltaNum & PACKET_MASK];
+		if ( !old ) {
+			Com_Printf( "Delta from invalid frame (not supposed to happen!).\n" );
+		} else if ( old->snap.messageNum != header.deltaNum ) {
+			Com_Printf( "Delta frame too old.\n" );
+		} else if ( (unsigned)cl.parseEntitiesNum - old->snap.parseEntitiesNum > MAX_PARSE_ENTITIES - MAX_SNAPSHOT_ENTITIES ) {
+			Com_Printf( "Delta parseEntitiesNum too old.\n" );
 		} else {
-			newSnap.valid = qtrue;	// valid delta parse
+			base = old;
+			++snapshotRefs[base - snapshotPool];
+			header.valid = qtrue;
 		}
 	}
 
-	// read areamask
-	newSnap.areabytes = MSG_ReadByte( msg );
-
-	if ( newSnap.areabytes > sizeof(newSnap.areamask) )
-	{
-		Com_Error( ERR_DROP,"CL_ParseSnapshot: Invalid size %d for areamask", newSnap.areabytes );
-		return;
-	}
-
-	MSG_ReadData( msg, &newSnap.areamask, newSnap.areabytes );
-
-	// read playerinfo
-	SHOWNET( msg, "playerstate" );
-	if ( old ) {
-		MSG_ReadDeltaPlayerstate( msg, &old->ps, &newSnap.ps );
+	result = CL_ReserveSnapshotBlock();
+	frame = &result->snap;
+	*frame = header;
+	if ( backend ) {
+		uint64_t generation = snapshotGeneration;
+		// Worker-only copy; the main thread may clear/replace the baselines
+		// in cl while this decoder is outside the lock.
+		if ( !cl.workerBaselinesValid ) {
+			Com_Memcpy( workerBaselines, cl.entityBaselines, sizeof( workerBaselines ) );
+			cl.workerBaselinesValid = qtrue;
+		}
+		Com_UnlockEngine();
+		error = CL_ReadSnapshotDelta( msg, result, base, workerBaselines, showNet );
+		Com_LockEngine();
+		stale = generation != snapshotGeneration || !cl.workerBaselinesValid || clc.serverMessageSequence != frame->messageNum;
 	} else {
-		MSG_ReadDeltaPlayerstate( msg, NULL, &newSnap.ps );
+		error = CL_ReadSnapshotDelta( msg, result, base, cl.entityBaselines, showNet );
+	}
+	if ( base )
+		--snapshotRefs[base - snapshotPool];
+	if ( stale || error || !frame->valid ) {
+		--snapshotRefs[result - snapshotPool];
+		if ( stale )
+			return qfalse;
+		if ( error )
+			Com_Error( ERR_DROP, "CL_ParseSnapshot: %s", error );
+		return qtrue;
 	}
 
-	// read packet entities
-	SHOWNET( msg, "packet entities" );
-	CL_ParsePacketEntities( msg, old, &newSnap );
-
-	// if not valid, dump the entire thing now that it has
-	// been properly read
-	if ( !newSnap.valid ) {
-		return;
-	}
-
-	// clear the valid flags of any snapshots between the last
-	// received and this one, so if there was a dropped packet
-	// it won't look like something valid to delta from next
-	// time we wrap around in the buffer
-	oldMessageNum = cl.snap.messageNum + 1;
-
-	if ( newSnap.messageNum - oldMessageNum >= PACKET_BACKUP ) {
-		oldMessageNum = newSnap.messageNum - ( PACKET_BACKUP - 1 );
-	}
-
-	for ( i = 0, n = newSnap.messageNum - oldMessageNum; i < n; i++ ) {
-		cl.snapshots[ ( oldMessageNum + i ) & PACKET_MASK ].valid = qfalse;
-	}
-
-	// copy to the current good spot
-	cl.snap = newSnap;
-	cl.snap.ping = 999;
-	// calculate ping time
-	for ( i = 0 ; i < PACKET_BACKUP ; i++ ) {
-		packetNum = ( clc.netchan.outgoingSequence - 1 - i ) & PACKET_MASK;
-		if ( cl.snap.ps.commandTime - cl.outPackets[packetNum].p_serverTime >= 0 ) {
+	frame->parseEntitiesNum = cl.parseEntitiesNum;
+	frame->ping = 999;
+	for ( i = 0; i < PACKET_BACKUP; i++ ) {
+		int packetNum = (clc.netchan.outgoingSequence - 1 - i) & PACKET_MASK;
+		if ( frame->ps.commandTime - cl.outPackets[packetNum].p_serverTime >= 0 ) {
 			// A queued snapshot can predate packets sent while waiting for present.
-			int age = (int)((unsigned)cl.snap.receivedTime - cl.outPackets[packetNum].p_realtime);
+			int age = (int)((unsigned)frame->receivedTime - cl.outPackets[packetNum].p_realtime);
 			if ( age < 0 )
 				continue;
-			cl.snap.ping = age;
+			frame->ping = age;
 			break;
 		}
 	}
-	// save the frame off in the backup array for later delta comparisons
-	cl.snapshots[cl.snap.messageNum & PACKET_MASK] = cl.snap;
 
-	if (cl_shownet->integer == 3) {
-		Com_Printf( "   snapshot:%i  delta:%i  ping:%i\n", cl.snap.messageNum,
-		cl.snap.deltaNum, cl.snap.ping );
+	// Invalidate skipped message slots, then transfer the reservation to
+	// the live history. The payload is immutable from this point on.
+	advance = (int)((unsigned)frame->messageNum - cl.snap.messageNum);
+	for ( i = 1; i < advance && i < PACKET_BACKUP; i++ ) {
+		slot = ((unsigned)frame->messageNum - i) & PACKET_MASK;
+		CL_ClearSnapshotSlot( &cl.snapshotHistory[slot] );
+		cl.snapshots[slot].valid = qfalse;
 	}
+	slot = frame->messageNum & PACKET_MASK;
+	CL_ClearSnapshotSlot( &cl.snapshotHistory[slot] );
+	cl.snapshotHistory[slot] = result;
+	cl.snapshots[slot] = cl.snap = *frame;
+
+	// Only CL_WriteSnapshot (re-recording playback) needs the old ring.
+	// Live recording stores the original packets and never reads it.
+	if ( clc.demoplaying ) {
+		for ( i = 0; i < frame->numEntities; i++ )
+			cl.parseEntities[((unsigned)frame->parseEntitiesNum + i) & (MAX_PARSE_ENTITIES - 1)] = result->entities[i];
+	}
+	cl.parseEntitiesNum = (int)((unsigned)cl.parseEntitiesNum + frame->numEntities);
+	cl_paused->modified = qfalse;
+	if ( frame->deltaNum <= 0 )
+		clc.demowaiting = qfalse;
+	if ( !clc.demoplaying && !com_sv_running->integer && !(frame->snapFlags & SNAPFLAG_NOT_ACTIVE) )
+		CL_ObserveSnapshotTime( &cl.snapshotClock, frame->receivedTime, frame->serverTime, frame->snapFlags );
+
+	if ( showNet == 3 )
+		Com_Printf( "   snapshot:%i  delta:%i  ping:%i\n", frame->messageNum, frame->deltaNum, frame->ping );
 
 	cl.newSnapshots = qtrue;
-
 	clc.eventMask |= EM_SNAPSHOT;
+	return qtrue;
 }
 
 
@@ -532,7 +487,7 @@ static void CL_ParseGamestate( msg_t *msg ) {
 	CL_ClearState();
 
 	// all configstring updates received before new gamestate must be discarded
-	for ( i = 0; i < MAX_RELIABLE_COMMANDS; i++ ) {
+	for ( i = 0; i < CL_SERVER_COMMANDS; i++ ) {
 		s = clc.serverCommands[ i ];
 		if ( !strncmp( s, "cs ", 3 ) || !strncmp( s, "bcs0 ", 5 ) || !strncmp( s, "bcs1 ", 5 ) || !strncmp( s, "bcs2 ", 5 ) ) {
 			clc.serverCommandsIgnore[ i ] = qtrue;
@@ -583,7 +538,8 @@ static void CL_ParseGamestate( msg_t *msg ) {
 			}
 
 			es = &cl.entityBaselines[ newnum ];
-			MSG_ReadDeltaEntity( msg, &nullstate, es, newnum );
+			if ( !MSG_ReadDeltaEntity( msg, &nullstate, es, newnum, cl_shownet->integer ) )
+				Com_Error( ERR_DROP, "%s: invalid entityState field count", __func__ );
 			cl.baselineUsed[ newnum ] = 1;
 		} else {
 			Com_Error( ERR_DROP, "%s: bad command byte", __func__ );
@@ -811,7 +767,7 @@ static void CL_ParseCommandString( msg_t *msg ) {
 	}
 	clc.serverCommandSequence = seq;
 
-	index = seq & (MAX_RELIABLE_COMMANDS-1);
+	index = seq & CL_SERVER_COMMAND_MASK;
 	Q_strncpyz( clc.serverCommands[ index ], s, sizeof( clc.serverCommands[ index ] ) );
 	clc.serverCommandsIgnore[ index ] = qfalse;
 
@@ -820,7 +776,7 @@ static void CL_ParseCommandString( msg_t *msg ) {
 #endif
 	// -EC- : we may stuck on downloading because of non-working cgvm
 	// or in "awaiting snapshot..." state so handle "disconnect" here
-	if ( ( !cgvm && cls.state == CA_CONNECTED && clc.download != FS_INVALID_HANDLE ) || ( cgvm && cls.state == CA_PRIMED ) ) {
+	if ( ( cls.state == CA_CONNECTED && !cgvm && clc.download != FS_INVALID_HANDLE ) || ( cls.state == CA_PRIMED && cgvm ) ) {
 		const char *text;
 		Cmd_TokenizeString( s );
 		if ( !Q_stricmp( Cmd_Argv(0), "disconnect" ) ) {
@@ -843,8 +799,7 @@ static void CL_ParseCommandString( msg_t *msg ) {
 CL_ParseServerMessage
 =====================
 */
-void CL_ParseServerMessage( msg_t *msg ) {
-	int cmd;
+clParseResult_t CL_ParseServerMessage( msg_t *msg, qboolean backend ) {
 
 	if ( cl_shownet->integer == 1 ) {
 		Com_Printf( "%i ",msg->cursize );
@@ -871,8 +826,14 @@ void CL_ParseServerMessage( msg_t *msg ) {
 		}
 	}
 
-	// parse the message
+	return CL_ParseServerCommands( msg, backend );
+}
+
+// A message can mix reliable commands, snapshots and main-thread work.
+// Resume at the original bit position; never process the netchan or ACK twice.
+clParseResult_t CL_ParseServerCommands( msg_t *msg, qboolean backend ) {
 	while ( 1 ) {
+		int cmd, bit = msg->bit, readcount = msg->readcount;
 		if ( msg->readcount > msg->cursize ) {
 			Com_Error( ERR_DROP,"%s: read past end of server message", __func__ );
 			break;
@@ -883,6 +844,12 @@ void CL_ParseServerMessage( msg_t *msg ) {
 		if ( cmd == svc_EOF ) {
 			SHOWNET( msg, "END OF MESSAGE" );
 			break;
+		}
+
+		if ( backend && cmd != svc_nop && cmd != svc_serverCommand && cmd != svc_snapshot ) {
+			msg->bit = bit;
+			msg->readcount = readcount;
+			return CL_PARSE_MAIN;
 		}
 
 		if ( cl_shownet->integer >= 2 ) {
@@ -907,11 +874,12 @@ void CL_ParseServerMessage( msg_t *msg ) {
 			CL_ParseGamestate( msg );
 			break;
 		case svc_snapshot:
-			CL_ParseSnapshot( msg );
+			if ( !CL_ParseSnapshot( msg, backend ) )
+				return CL_PARSE_STALE;
 			break;
 		case svc_download:
 			if ( clc.demofile != FS_INVALID_HANDLE )
-				return;
+				return CL_PARSE_DONE;
 			CL_ParseDownload( msg );
 			break;
 		case svc_voipSpeex: // ioq3 extension
@@ -920,7 +888,7 @@ void CL_ParseServerMessage( msg_t *msg ) {
 			CL_ParseVoip( msg, qtrue );
 			break;
 #else
-			return;
+			return CL_PARSE_DONE;
 #endif
 		case svc_voipOpus: // ioq3 extension
 			clc.dm68compat = qfalse;
@@ -928,8 +896,9 @@ void CL_ParseServerMessage( msg_t *msg ) {
 			CL_ParseVoip( msg, !clc.voipEnabled );
 			break;
 #else
-			return;
+			return CL_PARSE_DONE;
 #endif
 		}
 	}
+	return CL_PARSE_DONE;
 }

@@ -22,6 +22,51 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "cm_local.h"
 
 
+void CM_ExpandVisited( cmVisited_t *visited ) {
+	unsigned i;
+
+	// No zone/hunk calls on the query path. The validated map indices and
+	// counts bound this allocation to one bit per brush/surface (rounded up).
+	visited->dense = calloc( visited->numWords, sizeof( *visited->dense ) );
+	if ( !visited->dense ) {
+		Com_Error( ERR_DROP, "CM_ExpandVisited: out of memory" );
+	}
+	for ( i = 0; i < ARRAY_LEN( visited->local ); i++ ) {
+		const cmVisitBlock_t *block = &visited->local[i];
+		if ( block->bits ) {
+			visited->dense[block->key] = block->bits;
+		}
+	}
+}
+
+
+// Keep AngleVectors' arithmetic without the shared statics in q_math.c.
+void CM_AngleVectors( const vec3_t angles, vec3_t forward, vec3_t right, vec3_t up ) {
+	float angle;
+	volatile float sr, sp, sy, cr, cp, cy;
+
+	angle = angles[YAW] * (M_PI*2 / 360);
+	sy = sin( angle );
+	cy = cos( angle );
+	angle = angles[PITCH] * (M_PI*2 / 360);
+	sp = sin( angle );
+	cp = cos( angle );
+	angle = angles[ROLL] * (M_PI*2 / 360);
+	sr = sin( angle );
+	cr = cos( angle );
+
+	forward[0] = cp*cy;
+	forward[1] = cp*sy;
+	forward[2] = -sp;
+	right[0] = (-1*sr*sp*cy+-1*cr*-sy);
+	right[1] = (-1*sr*sp*sy+-1*cr*cy);
+	right[2] = -1*sr*cp;
+	up[0] = (cr*sp*cy+-sr*-sy);
+	up[1] = (cr*sp*sy+-sr*cy);
+	up[2] = cr*cp;
+}
+
+
 /*
 ==================
 CM_PointLeafnum_r
@@ -30,8 +75,8 @@ CM_PointLeafnum_r
 */
 static int CM_PointLeafnum_r( const vec3_t p, int num ) {
 	float		d;
-	cNode_t		*node;
-	cplane_t	*plane;
+	const cNode_t *node;
+	const cplane_t *plane;
 
 	while (num >= 0)
 	{
@@ -48,7 +93,7 @@ static int CM_PointLeafnum_r( const vec3_t p, int num ) {
 			num = node->children[0];
 	}
 
-	c_pointcontents++;		// optimize counter
+	CM_AddTraceStat( &c_pointcontents, 1 );
 
 	return -1 - num;
 }
@@ -87,11 +132,11 @@ void CM_StoreLeafs( leafList_t *ll, int nodenum ) {
 	ll->list[ ll->count++ ] = leafNum;
 }
 
-void CM_StoreBrushes( leafList_t *ll, int nodenum ) {
+static void CM_StoreBrushes( leafList_t *ll, int nodenum ) {
 	int			i, k;
 	int			leafnum;
 	int			brushnum;
-	cLeaf_t		*leaf;
+	const cLeaf_t *leaf;
 	cbrush_t	*b;
 
 	leafnum = -1 - nodenum;
@@ -100,11 +145,10 @@ void CM_StoreBrushes( leafList_t *ll, int nodenum ) {
 
 	for ( k = 0 ; k < leaf->numLeafBrushes ; k++ ) {
 		brushnum = cm.leafbrushes[leaf->firstLeafBrush+k];
-		b = &cm.brushes[brushnum];
-		if ( b->checkcount == cm.checkcount ) {
+		if ( CM_AlreadyVisited( ll->visited, brushnum, qfalse ) ) {
 			continue;	// already checked this brush in another leaf
 		}
-		b->checkcount = cm.checkcount;
+		b = &cm.brushes[brushnum];
 		for ( i = 0 ; i < 3 ; i++ ) {
 			if ( b->bounds[0][i] >= ll->bounds[1][i] || b->bounds[1][i] <= ll->bounds[0][i] ) {
 				break;
@@ -117,7 +161,7 @@ void CM_StoreBrushes( leafList_t *ll, int nodenum ) {
 			ll->overflowed = qtrue;
 			return;
 		}
-		((cbrush_t **)ll->list)[ ll->count++ ] = b;
+		ll->brushList[ ll->count++ ] = b;
 	}
 #if 0
 	// store patches?
@@ -139,7 +183,7 @@ Fills in a list of all the leafs touched
 */
 void CM_BoxLeafnums_r( leafList_t *ll, int nodenum ) {
 	cplane_t	*plane;
-	cNode_t		*node;
+	const cNode_t *node;
 	int			s;
 
 	while (1) {
@@ -172,7 +216,10 @@ CM_BoxLeafnums
 int	CM_BoxLeafnums( const vec3_t mins, const vec3_t maxs, int *list, int listsize, int *lastLeaf) {
 	leafList_t	ll;
 
-	cm.checkcount++;
+	if ( !cm.numNodes ) {
+		*lastLeaf = 0;
+		return 0;
+	}
 
 	VectorCopy( mins, ll.bounds[0] );
 	VectorCopy( maxs, ll.bounds[1] );
@@ -195,20 +242,26 @@ CM_BoxBrushes
 ==================
 */
 int CM_BoxBrushes( const vec3_t mins, const vec3_t maxs, cbrush_t **list, int listsize ) {
+	cmVisited_t visited;
 	leafList_t	ll;
 
-	cm.checkcount++;
+	if ( !cm.numNodes ) {
+		return 0;
+	}
+	CM_InitVisited( &visited, qfalse );
+	ll.visited = &visited;
 
 	VectorCopy( mins, ll.bounds[0] );
 	VectorCopy( maxs, ll.bounds[1] );
 	ll.count = 0;
 	ll.maxcount = listsize;
-	ll.list = (void *)list;
+	ll.brushList = list;
 	ll.storeLeafs = CM_StoreBrushes;
 	ll.lastLeaf = 0;
 	ll.overflowed = qfalse;
 	
 	CM_BoxLeafnums_r( &ll, 0 );
+	CM_FreeVisited( &visited );
 
 	return ll.count;
 }
@@ -223,52 +276,46 @@ CM_PointContents
 
 ==================
 */
-int CM_PointContents( const vec3_t p, clipHandle_t model ) {
-	int			leafnum;
-	int			i, k;
-	int			brushnum;
-	cLeaf_t		*leaf;
-	cbrush_t	*b;
-	int			contents;
-	float		d;
-	cmodel_t	*clipm;
+static int CM_PointContentsInBrush( const vec3_t p, const cbrush_t *b ) {
+	int i;
+	float d;
 
-	if (!cm.numNodes) {	// map not loaded
+	if ( !CM_BoundsIntersectPoint( b->bounds[0], b->bounds[1], p ) ) {
+		return 0;
+	}
+	for ( i = 0; i < b->numsides; i++ ) {
+		d = DotProduct( p, b->sides[i].plane->normal );
+		if ( d > b->sides[i].plane->dist ) {
+			return 0;
+		}
+	}
+	return b->contents;
+}
+
+int CM_PointContents( const vec3_t p, clipHandle_t model ) {
+	int k, brushnum, contents;
+	const cLeaf_t *leaf;
+	const cmodel_t *clipm;
+
+	if ( !cm.numNodes ) {	// map not loaded
 		return 0;
 	}
 
 	if ( model ) {
 		clipm = CM_ClipHandleToModel( model );
+		if ( clipm->tempBrush ) {
+			return CM_PointContentsInBrush( p, clipm->tempBrush );
+		}
 		leaf = &clipm->leaf;
 	} else {
-		leafnum = CM_PointLeafnum_r (p, 0);
-		leaf = &cm.leafs[leafnum];
+		leaf = &cm.leafs[ CM_PointLeafnum_r( p, 0 ) ];
 	}
 
 	contents = 0;
-	for (k=0 ; k<leaf->numLeafBrushes ; k++) {
+	for ( k = 0; k < leaf->numLeafBrushes; k++ ) {
 		brushnum = cm.leafbrushes[leaf->firstLeafBrush+k];
-		b = &cm.brushes[brushnum];
-
-		if ( !CM_BoundsIntersectPoint( b->bounds[0], b->bounds[1], p ) ) {
-			continue;
-		}
-
-		// see if the point is in the brush
-		for ( i = 0 ; i < b->numsides ; i++ ) {
-			d = DotProduct( p, b->sides[i].plane->normal );
-// FIXME test for Cash
-//			if ( d >= b->sides[i].plane->dist ) {
-			if ( d > b->sides[i].plane->dist ) {
-				break;
-			}
-		}
-
-		if ( i == b->numsides ) {
-			contents |= b->contents;
-		}
+		contents |= CM_PointContentsInBrush( p, &cm.brushes[brushnum] );
 	}
-
 	return contents;
 }
 
@@ -292,7 +339,7 @@ int	CM_TransformedPointContents( const vec3_t p, clipHandle_t model, const vec3_
 	if ( model != BOX_MODEL_HANDLE && 
 	(angles[0] || angles[1] || angles[2]) )
 	{
-		AngleVectors (angles, forward, right, up);
+		CM_AngleVectors( angles, forward, right, up );
 
 		VectorCopy (p_l, temp);
 		p_l[0] = DotProduct (temp, forward);

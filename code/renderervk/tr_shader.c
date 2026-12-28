@@ -51,50 +51,83 @@ return a hash value for the filename
 
 #define generateHashValue Com_GenerateHashValue
 
+static qboolean IsRemapShaderKnown( const shader_t *sh ) {
+	// Named fallback entries are accepted by RemapShader; only the global
+	// default shader (or NULL before initialization) triggers registration.
+	return sh && sh != tr.defaultShader;
+}
+
+static shader_t *FindRegisteredRemapTarget( const char *oldShader, const char *newShader ) {
+	shader_t *target;
+
+	if ( !tr.registered || !IsRemapShaderKnown( R_FindShaderByName( oldShader ) ) ) {
+		return NULL;
+	}
+
+	target = R_FindShaderByName( newShader );
+	return IsRemapShaderKnown( target ) ? target : NULL;
+}
+
+qboolean RE_CanRemapRegisteredShader( const char *oldShader, const char *newShader ) {
+	return FindRegisteredRemapTarget( oldShader, newShader ) != NULL;
+}
+
+static void RemapShaderFamily( const char *shaderName, shader_t *target, const char *timeOffset ) {
+	char strippedName[MAX_QPATH];
+	unsigned long hash;
+	shader_t *sh;
+
+	// Remap all variants of this name, regardless of lightmap.
+	COM_StripExtension( shaderName, strippedName, sizeof( strippedName ) );
+	hash = generateHashValue( strippedName, FILE_HASH_SIZE );
+	for ( sh = hashTable[hash]; sh; sh = sh->next ) {
+		if ( !Q_stricmp( sh->name, strippedName ) ) {
+			sh->remappedShader = sh == target ? NULL : target;
+		}
+	}
+
+	if ( timeOffset ) {
+		target->timeOffset = Q_atof( timeOffset );
+	}
+}
+
+qboolean RE_RemapRegisteredShader( const char *oldShader, const char *newShader, const char *timeOffset ) {
+	shader_t *target = FindRegisteredRemapTarget( oldShader, newShader );
+
+	if ( !target ) {
+		return qfalse;
+	}
+
+	RemapShaderFamily( oldShader, target, timeOffset );
+	return qtrue;
+}
+
 void RE_RemapShader(const char *shaderName, const char *newShaderName, const char *timeOffset) {
-	char		strippedName[MAX_QPATH];
-	int			hash;
 	shader_t	*sh, *sh2;
 	qhandle_t	h;
 
 	sh = R_FindShaderByName( shaderName );
-	if (sh == NULL || sh == tr.defaultShader) {
+	if ( !IsRemapShaderKnown( sh ) ) {
 		h = RE_RegisterShaderLightMap(shaderName, 0);
 		sh = R_GetShaderByHandle(h);
 	}
-	if (sh == NULL || sh == tr.defaultShader) {
+	if ( !IsRemapShaderKnown( sh ) ) {
 		ri.Printf( PRINT_WARNING, "WARNING: RE_RemapShader: shader %s not found\n", shaderName );
 		return;
 	}
 
 	sh2 = R_FindShaderByName( newShaderName );
-	if (sh2 == NULL || sh2 == tr.defaultShader) {
+	if ( !IsRemapShaderKnown( sh2 ) ) {
 		h = RE_RegisterShaderLightMap(newShaderName, 0);
 		sh2 = R_GetShaderByHandle(h);
 	}
 
-	if (sh2 == NULL || sh2 == tr.defaultShader) {
+	if ( !IsRemapShaderKnown( sh2 ) ) {
 		ri.Printf( PRINT_WARNING, "WARNING: RE_RemapShader: new shader %s not found\n", newShaderName );
 		return;
 	}
 
-	// remap all the shaders with the given name
-	// even tho they might have different lightmaps
-	COM_StripExtension(shaderName, strippedName, sizeof(strippedName));
-	hash = generateHashValue(strippedName, FILE_HASH_SIZE);
-	for (sh = hashTable[hash]; sh; sh = sh->next) {
-		if (Q_stricmp(sh->name, strippedName) == 0) {
-			if (sh != sh2) {
-				sh->remappedShader = sh2;
-			} else {
-				sh->remappedShader = NULL;
-			}
-		}
-	}
-
-	if ( timeOffset ) {
-		sh2->timeOffset = Q_atof( timeOffset );
-	}
+	RemapShaderFamily( shaderName, sh2, timeOffset );
 }
 
 
@@ -3809,6 +3842,37 @@ static void R_CreateDefaultShading( image_t *image ) {
 	}
 }
 
+static shader_t *FindLoadedShader( const char *name, int lightmapIndex ) {
+	unsigned long hash = generateHashValue( name, FILE_HASH_SIZE );
+	shader_t *sh;
+
+	for ( sh = hashTable[hash]; sh; sh = sh->next ) {
+		// A named failure also prevents loading other lightmap variants.
+		if ( ( sh->lightmapSearchIndex == lightmapIndex || sh->defaultShader ) && !Q_stricmp( sh->name, name ) ) {
+			return sh;
+		}
+	}
+
+	return NULL;
+}
+
+qboolean R_FindRegisteredShader( const char *name, qhandle_t *result ) {
+	char strippedName[MAX_QPATH];
+	const shader_t *sh;
+
+	COM_StripExtension( name, strippedName, sizeof( strippedName ) );
+	// Both public registrations search for LIGHTMAP_2D. Mip/picmip and
+	// clamp flags only affect image loading on a miss, not the shader key.
+	sh = FindLoadedShader( strippedName, LIGHTMAP_2D );
+	if ( !sh || sh == tr.defaultShader ) {
+		return qfalse;
+	}
+
+	*result = sh->defaultShader ? 0 : sh->index;
+	return qtrue;
+}
+
+
 /*
 ===============
 R_FindShader
@@ -3839,7 +3903,6 @@ most world construction surfaces.
 */
 shader_t *R_FindShader( const char *name, int lightmapIndex, qboolean mipRawImage ) {
 	char		strippedName[MAX_QPATH];
-	unsigned long hash;
 	const char	*shaderText;
 	image_t		*image;
 	shader_t	*sh;
@@ -3859,21 +3922,9 @@ shader_t *R_FindShader( const char *name, int lightmapIndex, qboolean mipRawImag
 	}
 
 	COM_StripExtension(name, strippedName, sizeof(strippedName));
-
-	hash = generateHashValue(strippedName, FILE_HASH_SIZE);
-
-	//
-	// see if the shader is already loaded
-	//
-	for (sh = hashTable[hash]; sh; sh = sh->next) {
-		// NOTE: if there was no shader or image available with the name strippedName
-		// then a default shader is created with lightmapIndex == LIGHTMAP_NONE, so we
-		// have to check all default shaders otherwise for every call to R_FindShader
-		// with that same strippedName a new default shader is created.
-		if ( (sh->lightmapSearchIndex == lightmapIndex || sh->defaultShader) &&	!Q_stricmp(sh->name, strippedName)) {
-			// match found
-			return sh;
-		}
+	sh = FindLoadedShader( strippedName, lightmapIndex );
+	if ( sh ) {
+		return sh;
 	}
 
 	InitShader( strippedName, lightmapIndex );
@@ -3939,10 +3990,7 @@ shader_t *R_FindShader( const char *name, int lightmapIndex, qboolean mipRawImag
 
 
 qhandle_t RE_RegisterShaderFromImage(const char *name, int lightmapIndex, image_t *image, qboolean mipRawImage) {
-	unsigned long hash;
 	shader_t	*sh;
-
-	hash = generateHashValue(name, FILE_HASH_SIZE);
 
 	// probably not necessary since this function
 	// only gets called from tr_font.c with lightmapIndex == LIGHTMAP_2D
@@ -3951,18 +3999,9 @@ qhandle_t RE_RegisterShaderFromImage(const char *name, int lightmapIndex, image_
 		lightmapIndex = LIGHTMAP_WHITEIMAGE;
 	}
 
-	//
-	// see if the shader is already loaded
-	//
-	for (sh=hashTable[hash]; sh; sh=sh->next) {
-		// NOTE: if there was no shader or image available with the name strippedName
-		// then a default shader is created with lightmapIndex == LIGHTMAP_NONE, so we
-		// have to check all default shaders otherwise for every call to R_FindShader
-		// with that same strippedName a new default shader is created.
-		if ( (sh->lightmapSearchIndex == lightmapIndex || sh->defaultShader) && !Q_stricmp(sh->name, name)) {
-			// match found
-			return sh->index;
-		}
+	sh = FindLoadedShader( name, lightmapIndex );
+	if ( sh ) {
+		return sh->index;
 	}
 
 	InitShader( name, lightmapIndex );

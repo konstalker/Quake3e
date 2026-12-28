@@ -811,6 +811,7 @@ cluster
 ===============
 */
 static void R_MarkLeaves (void) {
+	static int showClusterGeneration;
 	const byte	*vis;
 	mnode_t	*leaf, *parent;
 	int		i;
@@ -831,16 +832,13 @@ static void R_MarkLeaves (void) {
 
 	// if r_showcluster was just turned on, remark everything 
 	if ( tr.viewCluster == cluster && !tr.refdef.areamaskModified 
-		&& !r_showcluster->modified ) {
+		&& showClusterGeneration == r_showcluster->modificationCount ) {
 		return;
 	}
 
-	if ( r_showcluster->modified || r_showcluster->integer ) {
-		r_showcluster->modified = qfalse;
-		if ( r_showcluster->integer ) {
-			ri.Printf( PRINT_ALL, "cluster:%i  area:%i\n", cluster, leaf->area );
-		}
-	}
+	showClusterGeneration = r_showcluster->modificationCount;
+	if ( r_showcluster->integer )
+		ri.Printf( PRINT_ALL, "cluster:%i  area:%i\n", cluster, leaf->area );
 
 	tr.visCount++;
 	tr.viewCluster = cluster;

@@ -636,7 +636,7 @@ static packetQueue_t *list_process( packetQueue_t *head, const int time_diff )
 #endif
 				Sys_SendPacket( item->length, item->data, &item->to );
 			head = list_remove( head, item );
-			Z_Free( item );
+			free( item );
 			item = next;
 		} else {
 			item = item->next;
@@ -665,7 +665,11 @@ void NET_QueuePacket( netsrc_t sock, int length, const void *data, const netadr_
 		offset = 999;
 	}
 
-	new = S_Malloc(sizeof(*new) + length);
+	// The worker queues and frees packets while the renderer can be
+	// inflating assets with the engine's non-thread-safe small zone.
+	new = malloc( sizeof( *new ) + length );
+	if ( !new )
+		Com_Error( ERR_FATAL, "NET_QueuePacket: out of memory" );
 	new->data = (byte *)( new + 1 );
 	Com_Memcpy(new->data, data, length);
 	new->length = length;

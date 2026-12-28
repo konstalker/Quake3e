@@ -518,8 +518,7 @@ int MSG_HashKey(const char *string, int maxlen) {
 }
 
 #ifndef DEDICATED
-extern cvar_t *cl_shownet;
-#define	LOG(x) if( cl_shownet && cl_shownet->integer == 4 ) { Com_Printf("%s ", x ); };
+#define	LOG(x) if ( showNet == 4 ) { Com_Printf( "%s ", x ); }
 #else
 #define	LOG(x)
 #endif
@@ -864,7 +863,7 @@ If the delta removes the entity, entityState_t->number will be set to MAX_GENTIT
 Can go from either a baseline or a previous packet_entity
 ==================
 */
-void MSG_ReadDeltaEntity( msg_t *msg, const entityState_t *from, entityState_t *to, int number ) {
+qboolean MSG_ReadDeltaEntity( msg_t *msg, const entityState_t *from, entityState_t *to, int number, int showNet ) {
 	int			i, lc;
 	int			numFields;
 	const netField_t *field;
@@ -875,7 +874,7 @@ void MSG_ReadDeltaEntity( msg_t *msg, const entityState_t *from, entityState_t *
 	int			startBit, endBit;
 
 	if ( number < 0 || number >= MAX_GENTITIES ) {
-		Com_Error( ERR_DROP, "Bad delta entity number: %i", number );
+		return qfalse;
 	}
 
 	if ( msg->bit == 0 ) {
@@ -889,25 +888,25 @@ void MSG_ReadDeltaEntity( msg_t *msg, const entityState_t *from, entityState_t *
 		Com_Memset( to, 0, sizeof( *to ) );	
 		to->number = MAX_GENTITIES - 1;
 #ifndef DEDICATED
-		if ( cl_shownet && ( cl_shownet->integer >= 2 || cl_shownet->integer == -1 ) ) {
+		if ( showNet >= 2 || showNet == -1 ) {
 			Com_Printf( "%3i: #%-3i remove\n", msg->readcount, number );
 		}
 #endif
-		return;
+		return qtrue;
 	}
 
 	// check for no delta
 	if ( MSG_ReadBits( msg, 1 ) == 0 ) {
 		*to = *from;
 		to->number = number;
-		return;
+		return qtrue;
 	}
 
 	numFields = ARRAY_LEN( entityStateFields );
 	lc = MSG_ReadByte(msg);
 
 	if ( lc > numFields || lc < 0 ) {
-		Com_Error( ERR_DROP, "invalid entityState field count" );
+		return qfalse;
 	}
 
 	to->number = number;
@@ -915,7 +914,7 @@ void MSG_ReadDeltaEntity( msg_t *msg, const entityState_t *from, entityState_t *
 #ifndef DEDICATED
 	// shownet 2/3 will interleave with other printed info, -1 will
 	// just print the delta records
-	if ( cl_shownet && ( cl_shownet->integer >= 2 || cl_shownet->integer == -1 ) ) {
+	if ( showNet >= 2 || showNet == -1 ) {
 		print = 1;
 		Com_Printf( "%3i: #%-3i ", msg->readcount, to->number );
 	} else {
@@ -984,6 +983,7 @@ void MSG_ReadDeltaEntity( msg_t *msg, const entityState_t *from, entityState_t *
 		}
 		Com_Printf( " (%i bits)\n", endBit - startBit  );
 	}
+	return qtrue;
 }
 
 
@@ -1204,7 +1204,7 @@ void MSG_WriteDeltaPlayerstate( msg_t *msg, const playerState_t *from, const pla
 MSG_ReadDeltaPlayerstate
 ===================
 */
-void MSG_ReadDeltaPlayerstate( msg_t *msg, const playerState_t *from, playerState_t *to ) {
+qboolean MSG_ReadDeltaPlayerstate( msg_t *msg, const playerState_t *from, playerState_t *to, int showNet ) {
 	int			i, lc;
 	int			bits;
 	const netField_t *field;
@@ -1231,7 +1231,7 @@ void MSG_ReadDeltaPlayerstate( msg_t *msg, const playerState_t *from, playerStat
 #ifndef DEDICATED	
 	// shownet 2/3 will interleave with other printed info, -2 will
 	// just print the delta records
-	if ( cl_shownet && ( cl_shownet->integer >= 2 || cl_shownet->integer == -2 ) ) {
+	if ( showNet >= 2 || showNet == -2 ) {
 		print = 1;
 		Com_Printf( "%3i: playerstate ", msg->readcount );
 	} else {
@@ -1245,7 +1245,7 @@ void MSG_ReadDeltaPlayerstate( msg_t *msg, const playerState_t *from, playerStat
 	lc = MSG_ReadByte(msg);
 
 	if ( lc > numFields || lc < 0 ) {
-		Com_Error( ERR_DROP, "invalid playerState field count" );
+		return qfalse;
 	}
 
 	for ( i = 0, field = playerStateFields ; i < lc ; i++, field++ ) {
@@ -1346,6 +1346,7 @@ void MSG_ReadDeltaPlayerstate( msg_t *msg, const playerState_t *from, playerStat
 		}
 		Com_Printf( " (%i bits)\n", endBit - startBit  );
 	}
+	return qtrue;
 }
 
 //===========================================================================

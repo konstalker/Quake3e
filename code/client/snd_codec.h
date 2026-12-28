@@ -44,15 +44,19 @@ typedef struct snd_stream_s
 	snd_codec_t *codec;
 	fileHandle_t file;
 	snd_info_t info;
+	const byte *data;	// immutable snapshot, or NULL for a main-thread FS stream
 	int length;
-	int pos;
+	int pos;		// byte position in the source, not in decoded PCM
+	int dataStart;
+	int pcmPos;		// decoded sample-frame position
 	void *ptr;
 } snd_stream_t;
 
 // Codec functions
 typedef void *(*CODEC_LOAD)(const char *filename, snd_info_t *info);
-typedef snd_stream_t *(*CODEC_OPEN)(const char *filename);
+typedef qboolean (*CODEC_OPEN)(snd_stream_t *stream);
 typedef int (*CODEC_READ)(snd_stream_t *stream, int bytes, void *buffer);
+typedef qboolean (*CODEC_SEEK)(snd_stream_t *stream, int frame);
 typedef void (*CODEC_CLOSE)(snd_stream_t *stream);
 
 // Codec data structure
@@ -62,6 +66,7 @@ struct snd_codec_s
 	CODEC_LOAD load;
 	CODEC_OPEN open;
 	CODEC_READ read;
+	CODEC_SEEK seek;
 	CODEC_CLOSE close;
 	snd_codec_t *next;
 };
@@ -71,27 +76,21 @@ void S_CodecInit( void );
 void S_CodecShutdown( void );
 void *S_CodecLoad(const char *filename, snd_info_t *info);
 snd_stream_t *S_CodecOpenStream(const char *filename);
+// Open on the engine thread. The result uses no FS handle or engine allocator.
+// needsFile distinguishes a staging failure from a missing/unsupported sound.
+snd_stream_t *S_CodecOpenBufferedStream(const char *filename, int maxBytes, qboolean *needsFile);
 void S_CodecCloseStream(snd_stream_t *stream);
 int S_CodecReadStream(snd_stream_t *stream, int bytes, void *buffer);
+qboolean S_CodecSeekStream(snd_stream_t *stream, int frame);
 
 // Util functions (used by codecs)
-snd_stream_t *S_CodecUtilOpen(const char *filename, snd_codec_t *codec);
-void S_CodecUtilClose(snd_stream_t **stream);
+snd_stream_t *S_CodecOpenFileStream(const char *filename, snd_codec_t *codec);
+int S_CodecUtilRead(snd_stream_t *stream, void *buffer, int bytes);
+qboolean S_CodecUtilSeek(snd_stream_t *stream, int64_t offset, fsOrigin_t origin);
 
-// WAV Codec
 extern snd_codec_t wav_codec;
-void *S_WAV_CodecLoad(const char *filename, snd_info_t *info);
-snd_stream_t *S_WAV_CodecOpenStream(const char *filename);
-void S_WAV_CodecCloseStream(snd_stream_t *stream);
-int S_WAV_CodecReadStream(snd_stream_t *stream, int bytes, void *buffer);
-
-// Ogg Vorbis codec
 #ifdef USE_OGG_VORBIS
 extern snd_codec_t ogg_codec;
-void *S_OGG_CodecLoad(const char *filename, snd_info_t *info);
-snd_stream_t *S_OGG_CodecOpenStream(const char *filename);
-void S_OGG_CodecCloseStream(snd_stream_t *stream);
-int S_OGG_CodecReadStream(snd_stream_t *stream, int bytes, void *buffer);
-#endif // USE_OGG_VORBIS
+#endif
 
 #endif // !_SND_CODEC_H_

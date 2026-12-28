@@ -945,6 +945,12 @@ static void SV_ConnectionlessPacket( const netadr_t *from, msg_t *msg ) {
 	} else if (!Q_stricmp(c, "getchallenge")) {
 		SV_GetChallenge( from );
 	} else if (!Q_stricmp(c, "connect")) {
+#ifndef DEDICATED
+		// A local reconnect can reuse the same client slot and sequences.
+		if ( from->type == NA_LOOPBACK ) {
+			SV_InvalidateLocalSnapshot();
+		}
+#endif
 		SV_DirectConnect( from );
 #ifndef STANDALONE
 	} else if (!Q_stricmp(c, "ipAuthorize")) {
@@ -1257,12 +1263,21 @@ static void SV_Restart( const char *reason ) {
 	Cvar_VariableStringBuffer( "mapname", mapName, sizeof( mapName ) );
 	
 	if ( sv_shutdown ) {
-		SV_Shutdown( reason );
+#ifndef DEDICATED
+		if ( Com_OnPhysicsThread() )
+			Cvar_Set( "sv_killserver", "1" );
+		else
+#endif
+			SV_Shutdown( reason );
 	}
 
 	Cbuf_AddText( va( "map %s\n", mapName ) );
 }
 
+
+qboolean SV_ShutdownRequested( void ) {
+	return sv_killserver && sv_killserver->integer;
+}
 
 /*
 ==================
@@ -1277,6 +1292,10 @@ void SV_Frame( int msec ) {
 	int		startTime;
 	int		i;
 
+#ifndef DEDICATED
+	// An error can bypass the previous frame's flush.
+	SV_InvalidateLocalSnapshot();
+#endif
 	if ( Cvar_CheckGroup( CVG_SERVER ) )
 		SV_TrackCvarChanges(); // update rate settings, etc.
 

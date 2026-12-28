@@ -100,12 +100,14 @@ typedef struct motifHints_s
 glwstate_t glw_state;
 
 Display *dpy = NULL;
+static qboolean xlibThreaded;
 int scrnum;
 
 Window win = 0;
 static Colormap winColormap = None;
 #ifdef USE_OPENGL_API
 static GLXContext ctx = NULL;
+static int swapIntervalGeneration;
 #endif
 static Atom wmDeleteEvent = None;
 static Atom motifWMHints = None;
@@ -1743,7 +1745,7 @@ void GLimp_InitGamma( glconfig_t *config )
 */
 static int qXErrorHandler( Display *dpy, XErrorEvent *ev )
 {
-	static char buf[1024];
+	char buf[1024];
 
 	XGetErrorText( dpy, ev->error_code, buf, sizeof( buf ) );
 	Com_Printf( "X Error of failed request: %s\n", buf) ;
@@ -1756,6 +1758,20 @@ static int qXErrorHandler( Display *dpy, XErrorEvent *ev )
 #endif
 
 	return 0;
+}
+
+
+static void GLW_InitX11( void )
+{
+	static qboolean initialized;
+
+	// XInitThreads must precede even XSetErrorHandler, including on Vulkan-first startup.
+	if ( !initialized ) {
+		xlibThreaded = XInitThreads() ? qtrue : qfalse;
+		initialized = qtrue;
+	}
+
+	XSetErrorHandler( &qXErrorHandler );
 }
 
 
@@ -1870,8 +1886,7 @@ void GLimp_Init( glconfig_t *config )
 	// initialize variables that may be referenced during window creation/setup
 	InitCvars();
 
-	// set up our custom error handler for X failures
-	XSetErrorHandler( &qXErrorHandler );
+	GLW_InitX11();
 
 	// feedback to renderer configuration
 	glw_state.config = config;
@@ -1896,7 +1911,7 @@ void GLimp_Init( glconfig_t *config )
 	if ( qglXSwapIntervalEXT || qglXSwapIntervalMESA || qglXSwapIntervalSGI )
 	{
 		Com_Printf( "...using GLX_EXT_swap_control\n" );
-		Cvar_SetModified( "r_swapInterval", qtrue ); // force a set next frame
+		swapIntervalGeneration = -1; // apply to the new context
 	}
 	else
 	{
@@ -1907,6 +1922,7 @@ void GLimp_Init( glconfig_t *config )
 
 	IN_Init();
 }
+
 
 
 /*
@@ -1921,8 +1937,8 @@ void GLimp_EndFrame( void )
 	//
 	// swapinterval stuff
 	//
-	if ( r_swapInterval->modified ) {
-		r_swapInterval->modified = qfalse;
+	if ( swapIntervalGeneration != r_swapInterval->modificationCount ) {
+		swapIntervalGeneration = r_swapInterval->modificationCount;
 
 		if ( qglXSwapIntervalEXT ) {
 			qglXSwapIntervalEXT( dpy, win, r_swapInterval->integer );
@@ -1958,9 +1974,26 @@ void GLimp_EndFrame( void )
 }
 #endif // USE_OPENGL_API
 
+qboolean GLimp_SetCurrent( qboolean bind )
+{
+	// Vulkan uses the same X11 window and display as GLX.
+	if ( !xlibThreaded )
+		return qfalse;
+#ifdef USE_OPENGL_API
+	if ( ctx ) {
+		if ( !dpy || !win || !qglXMakeCurrent )
+			return qfalse;
+		return qglXMakeCurrent( dpy, bind ? win : None, bind ? ctx : NULL ) ? qtrue : qfalse;
+	}
+#else
+	(void)bind;
+#endif
+	return qtrue;
+}
 
 #ifdef USE_VULKAN_API
 /*
+============
 ** GLW_LoadVulkan
 */
 static qboolean GLW_LoadVulkan( void )
@@ -2018,8 +2051,7 @@ void VKimp_Init( glconfig_t *config )
 	// initialize variables that may be referenced during window creation/setup
 	InitCvars();
 
-	// set up our custom error handler for X failures
-	XSetErrorHandler( &qXErrorHandler );
+	GLW_InitX11();
 
 	// feedback to renderer configuration
 	glw_state.config = config;

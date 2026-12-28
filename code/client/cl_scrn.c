@@ -597,9 +597,15 @@ This will be called twice if rendering in stereo mode
 ==================
 */
 static void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
-	qboolean uiFullscreen;
+	qboolean uiFullscreen, remoteDraw = cl.draw.active && !com_sv_running->integer;
 
+	// Only the remote path also releases the lock around BeginFrame. The
+	// synchronous renderer may read live engine settings on a listen server.
+	if ( remoteDraw )
+		Com_UnlockEngine();
 	re.BeginFrame( stereoFrame );
+	if ( remoteDraw )
+		Com_LockEngine();
 
 	uiFullscreen = (uivm && VM_Call( uivm, 0, UI_IS_FULLSCREEN ));
 
@@ -686,16 +692,33 @@ This is called every frame, and can also be called explicitly to flush
 text to the screen.
 ==================
 */
+static qboolean scr_drawing;
+
+void SCR_AbortScreen( void ) {
+	Com_LockEngine();
+	CL_UnpinSnapshotHistory();
+	cl.draw.active = qfalse;
+	scr_drawing = qfalse;
+	Com_UnlockEngine();
+}
+
 void SCR_UpdateScreen( void ) {
-	static int recursive;
-	static int framecount;
+	static int framecount = -1;
 	static int next_frametime;
 
-	if ( !scr_initialized )
-		return; // not initialized yet
+	// CG_UPDATESCREEN is for loading, not re-entering an in-flight draw.
+	if ( !scr_initialized || scr_drawing || cl.draw.active )
+		return;
 
 	if ( framecount == cls.framecount ) {
-		int ms = Sys_Milliseconds();
+		int ms;
+		qboolean gameTicks;
+		Com_LockEngine();
+		gameTicks = CL_GameTicks();
+		Com_UnlockEngine();
+		if ( gameTicks )
+			return;
+		ms = Sys_Milliseconds();
 		if ( next_frametime && ms - next_frametime < 0 ) {
 			re.ThrottleBackend();
 		} else {
@@ -706,22 +729,34 @@ void SCR_UpdateScreen( void ) {
 		framecount = cls.framecount;
 	}
 
-	if ( ++recursive > 2 ) {
-		Com_Error( ERR_FATAL, "SCR_UpdateScreen: recursively called" );
-	}
-	recursive = 1;
+	scr_drawing = qtrue;
 
 	// If there is no VM, there are also no rendering commands issued. Stop the renderer in
 	// that case.
 	if ( uivm )
 	{
 		int in_anaglyphMode;
+		qboolean concurrent, speeds;
 
-		// building the frame (cgame/UI VM calls, renderer frontend)
-		// touches shared engine state; serialize against the
-		// physics thread, but release the lock for EndFrame so
-		// physics keeps ticking while the GPU swap waits
+		// One pinned history and set of collision options for both eyes.
+		// The main thread still owns world/VM load and teardown.
 		Com_LockEngine();
+		CL_BeginRenderTick();
+		concurrent = cls.state == CA_ACTIVE && !clc.demoplaying &&
+			( com_sv_running->integer ?
+				NET_IsLocalAddress( &clc.netchan.remoteAddress ) && Com_PhysicsWorkerActive() :
+				clc.backendNetwork );
+		if ( concurrent ) {
+			if ( cl.draw.cmdNumber != cl.cmdNumber ) {
+				cl.draw.cmdNumber = cl.cmdNumber;
+				Com_Memcpy( cl.draw.cmds, cl.cmds, sizeof( cl.draw.cmds ) );
+			}
+			cl.draw.cmdTiming = cl.cmdTiming;
+			cl.draw.snap = cl.snap;
+			cl.draw.traceOptions = CM_GetTraceOptions();
+			CL_PinSnapshotHistory();
+			cl.draw.active = qtrue;
+		}
 		in_anaglyphMode = Cvar_VariableIntegerValue( "r_anaglyphMode" );
 		// if running in stereo, we need to draw the frame twice
 		if ( cls.glconfig.stereoEnabled || in_anaglyphMode) {
@@ -730,14 +765,19 @@ void SCR_UpdateScreen( void ) {
 		} else {
 			SCR_DrawScreenField( STEREO_CENTER );
 		}
+		if ( concurrent ) {
+			cl.draw.active = qfalse;
+			CL_UnpinSnapshotHistory();
+		}
+		speeds = com_speeds->integer != 0;
 		Com_UnlockEngine();
 
-		if ( com_speeds->integer ) {
+		if ( speeds ) {
 			re.EndFrame( &time_frontend, &time_backend );
 		} else {
 			re.EndFrame( NULL, NULL );
 		}
 	}
 
-	recursive = 0;
+	scr_drawing = qfalse;
 }

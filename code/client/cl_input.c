@@ -823,7 +823,11 @@ static qboolean CL_PacketDue( qboolean last ) {
 	// the 8/8/9 ms pattern must still send every command at a 120 pps cap.
 	t->packetAcc += MIN( cl_maxpackets->integer, t->rate );
 	if ( t->packetAcc >= t->rate ) {
-		t->packetAcc -= t->rate;
+		// A delayed worker can complete several movement windows at once.
+		// Send their history together, not a burst of overdue datagrams.
+		if ( clc.backendNetwork && !last && !full )
+			return qfalse;
+		t->packetAcc %= t->rate;
 		return qtrue;
 	}
 	if ( full ) {
@@ -895,6 +899,11 @@ static void CL_CreateNewCommandsAt( unsigned now ) {
 		// only on a clock discontinuity or when skipping stale windows.
 		if ( !dropped && drift >= -CL_CMD_RESYNC_MSEC && drift <= CL_CMD_RESYNC_MSEC ) {
 			offset = fixed;
+		} else if ( clc.backendNetwork && drift < -dropped ) {
+			// A delayed remote snapshot is not a pause. Absorb a negative
+			// correction only in time already lost to a local scheduler stall.
+			// A new map clears haveStamp above and starts a fresh timeline.
+			offset = fixed - dropped;
 		} else if ( drift < -dropped ) {
 			// The server may have simulated less than our catch-up budget.
 			// Keep only complete windows newer than the last generated stamp.
@@ -970,14 +979,15 @@ static qboolean CL_ReadyToSendPacket( void ) {
 	}
 
 	// If we are downloading, we send no less than 50ms between packets
-	if ( *clc.downloadTempName && cls.realtime - clc.lastPacketSentTime < 50 ) {
+	delta = (int)((unsigned)Sys_Milliseconds() - clc.lastPacketSentTime);
+	if ( *clc.downloadTempName && delta < 50 ) {
 		return qfalse;
 	}
 
 	// if we don't have a valid gamestate yet, only send one packet a second
 	if ( cls.state != CA_ACTIVE && cls.state != CA_PRIMED &&
 		!*clc.downloadTempName &&
-		cls.realtime - clc.lastPacketSentTime < RETRANSMIT_TIMEOUT ) {
+		delta < RETRANSMIT_TIMEOUT ) {
 		return qfalse;
 	}
 
@@ -1093,7 +1103,7 @@ void CL_WritePacket( int repeat ) {
 		// also use the message acknowledge
 		key ^= clc.serverMessageSequence;
 		// also use the last acknowledged server command in the key
-		key ^= MSG_HashKey(clc.serverCommands[ clc.serverCommandSequence & (MAX_RELIABLE_COMMANDS-1) ], 32);
+		key ^= MSG_HashKey(clc.serverCommands[ clc.serverCommandSequence & CL_SERVER_COMMAND_MASK ], 32);
 
 		// write the oldest command first
 		for ( i = 0 ; i < count ; i++ ) {
@@ -1114,7 +1124,7 @@ void CL_WritePacket( int repeat ) {
 	cl.outPackets[ packetNum ].p_serverTime = oldcmd->serverTime;
 	cl.outPackets[ packetNum ].p_cmdNumber = cl.cmdNumber;
 	cl.cmdTiming.lastPacketTime = cl.cmdTiming.time;
-	clc.lastPacketSentTime = cls.realtime;
+	clc.lastPacketSentTime = cl.outPackets[ packetNum ].p_realtime;
 
 	if ( cl_showSend->integer ) {
 		Com_Printf( "%i ", buf.cursize );
@@ -1267,7 +1277,7 @@ void CL_InitInput( void ) {
 
 	cl_cmdFPS = Cvar_Get( "cl_cmdFPS", "500", CVAR_ARCHIVE_ND | CVAR_PROTECTED );
 	Cvar_CheckRange( cl_cmdFPS, "50", "1000", CV_INTEGER );
-	Cvar_SetDescription( cl_cmdFPS, "Client scheduler frequency, independent of render FPS." );
+	Cvar_SetDescription( cl_cmdFPS, "Live client game tick rate (input, prediction, audio) and network scheduler frequency, independent of display FPS." );
 
 
 	cl_pmoveFPS = Cvar_Get( "pmove_FPS", "125", CVAR_ARCHIVE_ND | CVAR_PROTECTED );

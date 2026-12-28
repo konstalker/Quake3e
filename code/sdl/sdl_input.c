@@ -1434,7 +1434,7 @@ void HandleEvents( void )
 						if ( gw_active ) {
 							gw_minimized = qfalse;
 							if ( re.SetColorMappings )
-								re.SetColorMappings();
+								CL_RequestColorMappings();
 						}
 						break;
 					// mouse focus:

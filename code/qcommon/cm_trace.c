@@ -72,7 +72,7 @@ CreateRotationMatrix
 ================
 */
 static void CreateRotationMatrix( const vec3_t angles, vec3_t matrix[3] ) {
-	AngleVectors(angles, matrix[0], matrix[1], matrix[2]);
+	CM_AngleVectors( angles, matrix[0], matrix[1], matrix[2] );
 	VectorInverse(matrix[1]);
 }
 
@@ -153,7 +153,7 @@ CM_TestBoxInBrush
 */
 static void CM_TestBoxInBrush( traceWork_t *tw, const cbrush_t *brush ) {
 	int			i;
-	cplane_t	*plane;
+	const cplane_t *plane;
 #ifdef USE_FIXED_PRECISION
 	double		dist;
 	double		d1;
@@ -163,10 +163,10 @@ static void CM_TestBoxInBrush( traceWork_t *tw, const cbrush_t *brush ) {
 	float		d1;
 	float		t;
 #endif
-	cbrushside_t	*side;
+	const cbrushside_t *side;
 	vec3_t		startp;
 
-	if (!brush->numsides) {
+	if ( !(brush->contents & tw->contents) || !brush->numsides ) {
 		return;
 	}
 
@@ -248,45 +248,29 @@ CM_TestInLeaf
 ================
 */
 static void CM_TestInLeaf( traceWork_t *tw, const cLeaf_t *leaf ) {
-	int			k;
-	int			brushnum;
-	cbrush_t	*b;
-	cPatch_t	*patch;
+	int k;
 
 	// test box position against all brushes in the leaf
-	for (k=0 ; k<leaf->numLeafBrushes ; k++) {
-		brushnum = cm.leafbrushes[leaf->firstLeafBrush+k];
-		b = &cm.brushes[brushnum];
-		if (b->checkcount == cm.checkcount) {
-			continue;	// already checked this brush in another leaf
-		}
-		b->checkcount = cm.checkcount;
-
-		if ( !(b->contents & tw->contents)) {
+	for ( k = 0; k < leaf->numLeafBrushes; k++ ) {
+		int brushnum = cm.leafbrushes[leaf->firstLeafBrush + k];
+		if ( CM_AlreadyVisited( tw->visited, brushnum, qfalse ) ) {
 			continue;
 		}
 
-		CM_TestBoxInBrush( tw, b );
+		CM_TestBoxInBrush( tw, &cm.brushes[brushnum] );
 		if ( tw->trace.allsolid ) {
 			return;
 		}
 	}
 
 	// test against all patches
-#ifdef BSPC
-	if (1) {
-#else
-	if ( !cm_noCurves->integer ) {
-#endif //BSPC
-		for ( k = 0 ; k < leaf->numLeafSurfaces ; k++ ) {
-			patch = cm.surfaces[ cm.leafsurfaces[ leaf->firstLeafSurface + k ] ];
-			if ( !patch ) {
+	if ( tw->options & CM_TRACE_CURVES ) {
+		for ( k = 0; k < leaf->numLeafSurfaces; k++ ) {
+			int surface = cm.leafsurfaces[leaf->firstLeafSurface + k];
+			const cPatch_t *patch = cm.surfaces[surface];
+			if ( !patch || CM_AlreadyVisited( tw->visited, surface, qtrue ) ) {
 				continue;
 			}
-			if ( patch->checkcount == cm.checkcount ) {
-				continue;	// already checked this brush in another leaf
-			}
-			patch->checkcount = cm.checkcount;
 
 			if ( !(patch->contents & tw->contents)) {
 				continue;
@@ -299,6 +283,15 @@ static void CM_TestInLeaf( traceWork_t *tw, const cLeaf_t *leaf ) {
 				return;
 			}
 		}
+	}
+}
+
+
+static void CM_TestInModel( traceWork_t *tw, const cmodel_t *model ) {
+	if ( model->tempBrush ) {
+		CM_TestBoxInBrush( tw, model->tempBrush );
+	} else {
+		CM_TestInLeaf( tw, &model->leaf );
 	}
 }
 
@@ -382,8 +375,7 @@ bounding box inside capsule check
 */
 static void CM_TestBoundingBoxInCapsule( traceWork_t *tw, clipHandle_t model ) {
 	vec3_t mins, maxs, offset, size[2];
-	clipHandle_t h;
-	cmodel_t *cmod;
+	cmBoxHull_t hull;
 	int i;
 
 	// mins maxs of the capsule
@@ -404,11 +396,10 @@ static void CM_TestBoundingBoxInCapsule( traceWork_t *tw, clipHandle_t model ) {
 	tw->sphere.halfheight = size[1][2];
 	VectorSet( tw->sphere.offset, 0, 0, size[1][2] - tw->sphere.radius );
 
-	// replace the capsule with the bounding box
-	h = CM_TempBoxModel(tw->size[0], tw->size[1], qfalse);
-	// calculate collision
-	cmod = CM_ClipHandleToModel( h );
-	CM_TestInLeaf( tw, &cmod->leaf );
+	// Keep the swapped box private to this query, not in the caller's slot.
+	CM_InitBoxHull( &hull );
+	CM_SetBoxHullBounds( &hull, tw->size[0], tw->size[1] );
+	CM_TestBoxInBrush( tw, &hull.brush );
 }
 
 
@@ -439,12 +430,7 @@ static void CM_PositionTest( traceWork_t *tw ) {
 	ll.lastLeaf = 0;
 	ll.overflowed = qfalse;
 
-	cm.checkcount++;
-
 	CM_BoxLeafnums_r( &ll, 0 );
-
-
-	cm.checkcount++;
 
 	// test the contents of the leafs
 	for (i=0 ; i < ll.count ; i++) {
@@ -472,7 +458,7 @@ CM_TraceThroughPatch
 static void CM_TraceThroughPatch( traceWork_t *tw, const cPatch_t *patch ) {
 	float		oldFrac;
 
-	c_patch_traces++;
+	tw->numPatchTraces++;
 
 	oldFrac = tw->trace.fraction;
 
@@ -492,7 +478,7 @@ CM_TraceThroughBrush
 */
 static void CM_TraceThroughBrush( traceWork_t *tw, const cbrush_t *brush ) {
 	int			i;
-	cplane_t	*plane, *clipplane;
+	const cplane_t *plane, *clipplane;
 #ifdef USE_FIXED_PRECISION
 	double		dist;
 	double		d1, d2;
@@ -505,19 +491,19 @@ static void CM_TraceThroughBrush( traceWork_t *tw, const cbrush_t *brush ) {
 	float		enterFrac, leaveFrac;
 	qboolean	getout, startout;
 	float		f;
-	cbrushside_t	*side, *leadside;
+	const cbrushside_t *side, *leadside;
 	vec3_t		startp;
 	vec3_t		endp;
+
+	if ( !(brush->contents & tw->contents) || !brush->numsides ||
+		 !CM_BoundsIntersect( tw->bounds[0], tw->bounds[1], brush->bounds[0], brush->bounds[1] ) ) {
+		return;
+	}
+	tw->numBrushTraces++;
 
 	enterFrac = -1.0;
 	leaveFrac = 1.0;
 	clipplane = NULL;
-
-	if ( !brush->numsides ) {
-		return;
-	}
-
-	c_brush_traces++;
 
 	getout = qfalse;
 	startout = qfalse;
@@ -707,51 +693,29 @@ CM_TraceThroughLeaf
 ================
 */
 static void CM_TraceThroughLeaf( traceWork_t *tw, const cLeaf_t *leaf ) {
-	int			k;
-	int			brushnum;
-	cbrush_t	*b;
-	cPatch_t	*patch;
+	int k;
 
 	// trace line against all brushes in the leaf
-	for ( k = 0 ; k < leaf->numLeafBrushes ; k++ ) {
-		brushnum = cm.leafbrushes[leaf->firstLeafBrush+k];
-
-		b = &cm.brushes[brushnum];
-		if ( b->checkcount == cm.checkcount ) {
-			continue;	// already checked this brush in another leaf
-		}
-		b->checkcount = cm.checkcount;
-
-		if ( !(b->contents & tw->contents) ) {
+	for ( k = 0; k < leaf->numLeafBrushes; k++ ) {
+		int brushnum = cm.leafbrushes[leaf->firstLeafBrush + k];
+		if ( CM_AlreadyVisited( tw->visited, brushnum, qfalse ) ) {
 			continue;
 		}
 
-		if ( !CM_BoundsIntersect( tw->bounds[0], tw->bounds[1],
-					b->bounds[0], b->bounds[1] ) ) {
-			continue;
-		}
-
-		CM_TraceThroughBrush( tw, b );
+		CM_TraceThroughBrush( tw, &cm.brushes[brushnum] );
 		if ( !tw->trace.fraction ) {
 			return;
 		}
 	}
 
 	// trace line against all patches in the leaf
-#ifdef BSPC
-	if (1) {
-#else
-	if ( !cm_noCurves->integer ) {
-#endif
-		for ( k = 0 ; k < leaf->numLeafSurfaces ; k++ ) {
-			patch = cm.surfaces[ cm.leafsurfaces[ leaf->firstLeafSurface + k ] ];
-			if ( !patch ) {
+	if ( tw->options & CM_TRACE_CURVES ) {
+		for ( k = 0; k < leaf->numLeafSurfaces; k++ ) {
+			int surface = cm.leafsurfaces[leaf->firstLeafSurface + k];
+			const cPatch_t *patch = cm.surfaces[surface];
+			if ( !patch || CM_AlreadyVisited( tw->visited, surface, qtrue ) ) {
 				continue;
 			}
-			if ( patch->checkcount == cm.checkcount ) {
-				continue;	// already checked this patch in another leaf
-			}
-			patch->checkcount = cm.checkcount;
 
 			if ( !(patch->contents & tw->contents) ) {
 				continue;
@@ -764,6 +728,15 @@ static void CM_TraceThroughLeaf( traceWork_t *tw, const cLeaf_t *leaf ) {
 		}
 	}
 }
+
+static void CM_TraceThroughModel( traceWork_t *tw, const cmodel_t *model ) {
+	if ( model->tempBrush ) {
+		CM_TraceThroughBrush( tw, model->tempBrush );
+	} else {
+		CM_TraceThroughLeaf( tw, &model->leaf );
+	}
+}
+
 
 #define RADIUS_EPSILON		1.0f
 
@@ -1034,8 +1007,7 @@ bounding box vs. capsule collision
 */
 static void CM_TraceBoundingBoxThroughCapsule( traceWork_t *tw, clipHandle_t model ) {
 	vec3_t mins, maxs, offset, size[2];
-	clipHandle_t h;
-	cmodel_t *cmod;
+	cmBoxHull_t hull;
 	int i;
 
 	// mins maxs of the capsule
@@ -1056,11 +1028,10 @@ static void CM_TraceBoundingBoxThroughCapsule( traceWork_t *tw, clipHandle_t mod
 	tw->sphere.halfheight = size[1][2];
 	VectorSet( tw->sphere.offset, 0, 0, size[1][2] - tw->sphere.radius );
 
-	// replace the capsule with the bounding box
-	h = CM_TempBoxModel(tw->size[0], tw->size[1], qfalse);
-	// calculate collision
-	cmod = CM_ClipHandleToModel( h );
-	CM_TraceThroughLeaf( tw, &cmod->leaf );
+	// Keep the swapped box private to this query, not in the caller's slot.
+	CM_InitBoxHull( &hull );
+	CM_SetBoxHullBounds( &hull, tw->size[0], tw->size[1] );
+	CM_TraceThroughBrush( tw, &hull.brush );
 }
 
 //=========================================================================================
@@ -1076,8 +1047,8 @@ a smaller intercept fraction.
 ==================
 */
 static void CM_TraceThroughTree( traceWork_t *tw, int num, float p1f, float p2f, const vec3_t p1, const vec3_t p2 ) {
-	cNode_t		*node;
-	cplane_t	*plane;
+	const cNode_t *node;
+	const cplane_t *plane;
 #ifdef USE_FIXED_PRECISION
 	double		t1, t2, offset;
 #else
@@ -1195,17 +1166,16 @@ CM_Trace
 ==================
 */
 static void CM_Trace( trace_t *results, const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs,
-						clipHandle_t model, const vec3_t origin, int brushmask, qboolean capsule, const sphere_t *sphere ) {
+						clipHandle_t model, const vec3_t origin, int brushmask, qboolean capsule, const sphere_t *sphere,
+						unsigned options ) {
 	int			i;
 	traceWork_t	tw;
+	cmVisited_t visited;
 	vec3_t		offset;
-	cmodel_t	*cmod;
+	const cmodel_t *cmod;
 
 	cmod = CM_ClipHandleToModel( model );
-
-	cm.checkcount++;		// for multi-check avoidance
-
-	c_traces++;				// for statistics, may be zeroed
+	CM_AddTraceStat( &c_traces, 1 );
 
 	// fill in a default trace
 	Com_Memset( &tw, 0, sizeof(tw) );
@@ -1228,6 +1198,11 @@ static void CM_Trace( trace_t *results, const vec3_t start, const vec3_t end, co
 
 	// set basic parms
 	tw.contents = brushmask;
+	tw.options = options;
+	if ( !model ) {
+		CM_InitVisited( &visited, (options & CM_TRACE_CURVES) != 0 );
+		tw.visited = &visited;
+	}
 
 	// adjust so that mins and maxs are always symmetric, which
 	// avoids some complications with plane expanding of rotated
@@ -1320,7 +1295,7 @@ static void CM_Trace( trace_t *results, const vec3_t start, const vec3_t end, co
 #ifdef ALWAYS_BBOX_VS_BBOX // FIXME - compile time flag?
 			if ( model == BOX_MODEL_HANDLE || model == CAPSULE_MODEL_HANDLE) {
 				tw.sphere.use = qfalse;
-				CM_TestInLeaf( &tw, &cmod->leaf );
+				CM_TestInModel( &tw, cmod );
 			}
 			else
 #elif defined(ALWAYS_CAPSULE_VS_CAPSULE)
@@ -1338,7 +1313,7 @@ static void CM_Trace( trace_t *results, const vec3_t start, const vec3_t end, co
 				}
 			}
 			else {
-				CM_TestInLeaf( &tw, &cmod->leaf );
+				CM_TestInModel( &tw, cmod );
 			}
 		} else {
 			CM_PositionTest( &tw );
@@ -1364,7 +1339,7 @@ static void CM_Trace( trace_t *results, const vec3_t start, const vec3_t end, co
 #ifdef ALWAYS_BBOX_VS_BBOX
 			if ( model == BOX_MODEL_HANDLE || model == CAPSULE_MODEL_HANDLE) {
 				tw.sphere.use = qfalse;
-				CM_TraceThroughLeaf( &tw, &cmod->leaf );
+				CM_TraceThroughModel( &tw, cmod );
 			}
 			else
 #elif defined(ALWAYS_CAPSULE_VS_CAPSULE)
@@ -1382,11 +1357,21 @@ static void CM_Trace( trace_t *results, const vec3_t start, const vec3_t end, co
 				}
 			}
 			else {
-				CM_TraceThroughLeaf( &tw, &cmod->leaf );
+				CM_TraceThroughModel( &tw, cmod );
 			}
 		} else {
 			CM_TraceThroughTree( &tw, 0, 0, 1, tw.start, tw.end );
 		}
+	}
+
+	if ( tw.visited ) {
+		CM_FreeVisited( tw.visited );
+	}
+	if ( tw.numBrushTraces ) {
+		CM_AddTraceStat( &c_brush_traces, tw.numBrushTraces );
+	}
+	if ( tw.numPatchTraces ) {
+		CM_AddTraceStat( &c_patch_traces, tw.numPatchTraces );
 	}
 
 	// generate endpos from the original, unmodified start/end
@@ -1418,10 +1403,16 @@ static void CM_Trace( trace_t *results, const vec3_t start, const vec3_t end, co
 CM_BoxTrace
 ==================
 */
+void CM_BoxTraceWithOptions( trace_t *results, const vec3_t start, const vec3_t end,
+						const vec3_t mins, const vec3_t maxs,
+						clipHandle_t model, int brushmask, qboolean capsule, unsigned options ) {
+	CM_Trace( results, start, end, mins, maxs, model, vec3_origin, brushmask, capsule, NULL, options );
+}
+
 void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 						const vec3_t mins, const vec3_t maxs,
 						clipHandle_t model, int brushmask, qboolean capsule ) {
-	CM_Trace( results, start, end, mins, maxs, model, vec3_origin, brushmask, capsule, NULL );
+	CM_BoxTraceWithOptions( results, start, end, mins, maxs, model, brushmask, capsule, CM_GetTraceOptions() );
 }
 
 
@@ -1433,10 +1424,10 @@ Handles offsetting and rotation of the end points for moving and
 rotating entities
 ==================
 */
-void CM_TransformedBoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
+void CM_TransformedBoxTraceWithOptions( trace_t *results, const vec3_t start, const vec3_t end,
 						const vec3_t mins, const vec3_t maxs,
 						clipHandle_t model, int brushmask,
-						const vec3_t origin, const vec3_t angles, qboolean capsule ) {
+						const vec3_t origin, const vec3_t angles, qboolean capsule, unsigned options ) {
 	trace_t		trace;
 	vec3_t		start_l, end_l;
 	qboolean	rotated;
@@ -1507,7 +1498,7 @@ void CM_TransformedBoxTrace( trace_t *results, const vec3_t start, const vec3_t 
 	}
 
 	// sweep the box through the model
-	CM_Trace( &trace, start_l, end_l, symetricSize[0], symetricSize[1], model, origin, brushmask, capsule, &sphere );
+	CM_Trace( &trace, start_l, end_l, symetricSize[0], symetricSize[1], model, origin, brushmask, capsule, &sphere, options );
 
 	// if the bmodel was rotated and there was a collision
 	if ( rotated && trace.fraction != 1.0 ) {
@@ -1523,4 +1514,12 @@ void CM_TransformedBoxTrace( trace_t *results, const vec3_t start, const vec3_t 
 	trace.endpos[2] = start[2] + trace.fraction * (end[2] - start[2]);
 
 	*results = trace;
+}
+
+void CM_TransformedBoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
+						const vec3_t mins, const vec3_t maxs,
+						clipHandle_t model, int brushmask,
+						const vec3_t origin, const vec3_t angles, qboolean capsule ) {
+	CM_TransformedBoxTraceWithOptions( results, start, end, mins, maxs, model, brushmask,
+									 origin, angles, capsule, CM_GetTraceOptions() );
 }

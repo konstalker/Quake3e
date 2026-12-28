@@ -67,14 +67,15 @@ static COM_TLS jmp_buf abortframe;	// an ERR_DROP occurred, exit the entire fram
 
 /*
 Engine lock: serializes access to shared engine/VM/FS/cvar state
-between the main (render) thread and the physics thread. It is
+between the game/platform thread and the physics thread. It is
 recursive, so nested sections (Com_Printf inside a locked
 section, SCR_UpdateScreen inside CL_Frame, ...) are fine.
 The physics thread holds it while ticking SV_Frame and while
 generating/sending client commands; the main thread holds it
 while processing events/packets, executing console commands
-and building the render frame (but not while waiting for the
-GPU in re.EndFrame, and not while sleeping in the frame pacer).
+and building local server frames. Remote cgame draws pin the
+history heads and lock only shared syscalls. Neither the frame pacer
+nor the display worker holds the engine lock while waiting.
 */
 static sysMutex_t	*com_engineMutex = NULL; // creation flag; locking is the fair ticket lock below
 static fairLock_t	com_engineFairLock;
@@ -85,8 +86,21 @@ static sysThread_t	*com_physicsThread;
 static qboolean		com_shuttingDown; // protected by com_engineMutex
 static COM_TLS qboolean	com_isPhysics;
 static COM_TLS qboolean	com_measureLocks;
-static COM_TLS int64_t	com_lockWaitUs;
+static COM_TLS int64_t	com_lockWaitUs, com_lockEnteredUs, com_lockHeldUs, com_lockLongestUs;
+// A worker error must not tear down the VM or renderer on the wrong thread.
+static struct {
+	qboolean pending;
+	errorParm_t code;
+	char message[MAXPRINTMSG];
+} workerError;
+// In particular Win32 console output can synchronously message the UI thread.
+static char workerLog[2 * MAXPRINTMSG];
+static int workerLogSize;
 static cvar_t *com_frameStats, *com_presentMode;
+
+qboolean Com_OnPhysicsThread( void ) {
+	return com_isPhysics;
+}
 #endif
 
 void Com_LockEngine( void ) {
@@ -100,22 +114,33 @@ void Com_LockEngine( void ) {
 	com_engineTicket = FairLock_TakeTicket( &com_engineFairLock );
 	FairLock_WaitTurn( &com_engineFairLock, com_engineTicket );
 #ifndef DEDICATED
-	if ( com_measureLocks )
-		com_lockWaitUs += Sys_Microseconds() - start;
+	if ( start ) {
+		com_lockEnteredUs = Sys_Microseconds();
+		com_lockWaitUs += com_lockEnteredUs - start;
+	}
 #else
 	(void)start;
 #endif
 }
 
 void Com_UnlockEngine( void ) {
-	if ( com_engineLockDepth > 0 && --com_engineLockDepth == 0 )
-		FairLock_Release( &com_engineFairLock, com_engineTicket );
+	if ( com_engineLockDepth <= 0 || --com_engineLockDepth )
+		return;
+#ifndef DEDICATED
+	if ( com_lockEnteredUs ) {
+		int64_t held = Sys_Microseconds() - com_lockEnteredUs;
+		com_lockHeldUs += held;
+		com_lockLongestUs = MAX( com_lockLongestUs, held );
+		com_lockEnteredUs = 0;
+	}
+#endif
+	FairLock_Release( &com_engineFairLock, com_engineTicket );
 }
 
 void Com_ForceUnlockEngine( void ) {
 	if ( com_engineLockDepth ) {
-		com_engineLockDepth = 0;
-		FairLock_Release( &com_engineFairLock, com_engineTicket );
+		com_engineLockDepth = 1;
+		Com_UnlockEngine();
 	}
 }
 
@@ -129,6 +154,16 @@ int32_t	x87_cw_cvfi = 0;
 static fileHandle_t logfile = FS_INVALID_HANDLE;
 static fileHandle_t com_journalFile = FS_INVALID_HANDLE ; // events are written here
 fileHandle_t com_journalDataFile = FS_INVALID_HANDLE; // config files are written here
+
+#ifndef DEDICATED
+qboolean Com_PhysicsWorkerActive( void ) {
+	return (com_isPhysics || com_physicsThread) && com_journalFile == FS_INVALID_HANDLE;
+}
+
+qboolean Com_MeasureGameWork( void ) {
+	return com_measureLocks;
+}
+#endif
 
 cvar_t	*com_viewlog;
 cvar_t	*com_speeds;
@@ -253,9 +288,28 @@ void FORMAT_PRINTF(1, 2) QDECL Com_Printf( const char *fmt, ... ) {
 	len = Q_vsnprintf( msg, sizeof( msg ), fmt, argptr );
 	va_end( argptr );
 
+#ifndef DEDICATED
+	if ( CL_OnRenderThread() ) {
+		CL_RenderLog( msg );
+		return;
+	}
+#endif
+
 	// console/redirect/logfile state is shared between the main
 	// and physics threads; recursive lock makes nested prints safe
 	Com_LockEngine();
+
+#ifndef DEDICATED
+	if ( com_isPhysics && !rd_buffer ) {
+		int size = (int)strlen( msg ) + 1;
+		if ( size <= sizeof( workerLog ) - workerLogSize ) {
+			Com_Memcpy( workerLog + workerLogSize, msg, size );
+			workerLogSize += size;
+		}
+		Com_UnlockEngine();
+		return;
+	}
+#endif
 
 	if ( rd_buffer && !rd_flushing ) {
 		if ( len + (int)strlen( rd_buffer ) > ( rd_buffersize - 1 ) ) {
@@ -369,6 +423,25 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 	static qboolean	calledSysError = qfalse;
 	int			currentTime;
 
+#ifndef DEDICATED
+	if ( CL_OnRenderThread() ) {
+		char message[MAXPRINTMSG];
+		va_start( argptr, fmt );
+		Q_vsnprintf( message, sizeof( message ), fmt, argptr );
+		va_end( argptr );
+		CL_RenderError( code, message );
+	}
+	if ( com_isPhysics ) {
+		Com_LockEngine();
+		va_start( argptr, fmt );
+		Q_vsnprintf( workerError.message, sizeof( workerError.message ), fmt, argptr );
+		va_end( argptr );
+		workerError.code = code;
+		workerError.pending = qtrue;
+		Q_longjmp( abortframe, 1 ); // worker recovery releases the lock
+	}
+#endif
+
 #if defined(_WIN32) && defined(_DEBUG)
 	if ( code != ERR_DISCONNECT && code != ERR_NEED_CD ) {
 		if ( !com_noErrorInterrupt->integer ) {
@@ -392,9 +465,9 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 
 	com_errorEntered = qtrue;
 #ifndef DEDICATED
-	// A drop can bypass the normal post-render handoff.
-	if ( !com_isPhysics )
-		NET_ClearInbox();
+	workerError.pending = qfalse;
+	CL_AbortRender();
+	CL_ResetNetworkEvents();
 #endif
 
 	Cvar_SetIntegerValue( "com_errorCode", code );
@@ -499,6 +572,14 @@ void NORETURN FORMAT_PRINTF(2, 3) QDECL Com_Error( errorParm_t code, const char 
 	Sys_Error( "%s", com_errorMessage );
 }
 
+
+#ifndef DEDICATED
+// Call under the engine lock before commands/events can replace the connection.
+void Com_CheckWorkerError( void ) {
+	if ( workerError.pending && !com_isPhysics )
+		Com_Error( workerError.code, "%s", workerError.message );
+}
+#endif
 
 /*
 =============
@@ -3072,6 +3153,13 @@ void Com_RunAndTimeServerPacket( const netadr_t *evFrom, msg_t *buf ) {
 
 
 #ifndef DEDICATED
+// Keep lifecycle/connectionless commands on the owner of the VMs and map.
+// This also preserves redirects for local console replies.
+static struct {
+	int length, serverId;
+	byte data[MAX_PACKETLEN];
+} serverLoopControl;
+
 // Under the engine lock. Local commands must reach the server even while
 // the main thread is blocked in present. Client replies stay on the main thread.
 static void Com_DrainServerLoopback( void ) {
@@ -3079,9 +3167,17 @@ static void Com_DrainServerLoopback( void ) {
 	msg_t msg;
 	netadr_t from;
 	MSG_Init( &msg, data, MAX_MSGLEN );
-	while ( NET_GetLoopPacket( NS_SERVER, &from, &msg ) ) {
-		if ( com_sv_running->integer )
-			Com_RunAndTimeServerPacket( &from, &msg );
+	while ( !serverLoopControl.length && NET_GetLoopPacket( NS_SERVER, &from, &msg ) ) {
+		if ( !com_sv_running->integer )
+			continue;
+		if ( Com_OnPhysicsThread() && msg.cursize >= 4 &&
+			data[0] == 255 && data[1] == 255 && data[2] == 255 && data[3] == 255 ) {
+			serverLoopControl.length = MIN( msg.cursize, sizeof( serverLoopControl.data ) );
+			serverLoopControl.serverId = Cvar_VariableIntegerValue( "sv_serverid" );
+			Com_Memcpy( serverLoopControl.data, data, serverLoopControl.length );
+			break;
+		}
+		Com_RunAndTimeServerPacket( &from, &msg );
 	}
 }
 #endif
@@ -3107,6 +3203,9 @@ int Com_EventLoop( void ) {
 	// and (for loopback) server packet handling into the game VM;
 	// serialize against the physics thread for the whole dispatch
 	Com_LockEngine();
+#ifndef DEDICATED
+	Com_CheckWorkerError();
+#endif
 
 	while ( 1 ) {
 		ev = Com_GetEvent();
@@ -3119,7 +3218,20 @@ int Com_EventLoop( void ) {
 			while ( NET_GetLoopPacket( NS_CLIENT, &evFrom, &buf ) ) {
 				CL_PacketEvent( &evFrom, &buf );
 			}
-			Com_DrainServerLoopback();
+			if ( serverLoopControl.length ) {
+				int len = serverLoopControl.length;
+				serverLoopControl.length = 0;
+				if ( com_sv_running->integer && serverLoopControl.serverId == Cvar_VariableIntegerValue( "sv_serverid" ) ) {
+					MSG_Init( &buf, bufData, MAX_MSGLEN );
+					buf.cursize = len;
+					Com_Memcpy( buf.data, serverLoopControl.data, len );
+					Com_Memset( &evFrom, 0, sizeof( evFrom ) );
+					evFrom.type = NA_LOOPBACK;
+					Com_RunAndTimeServerPacket( &evFrom, &buf );
+				}
+			}
+			if ( !Com_PhysicsWorkerActive() )
+				Com_DrainServerLoopback();
 #endif // !DEDICATED
 			Com_UnlockEngine();
 			return ev.evTime;
@@ -4279,7 +4391,7 @@ void Com_Init( char *commandLine ) {
 #ifndef DEDICATED
 	com_maxfps = Cvar_Get( "com_maxfps", "0", 0 ); // no default cap: 0 = unlimited
 	Cvar_CheckRange( com_maxfps, "0", "1000", CV_INTEGER );
-	Cvar_SetDescription( com_maxfps, "Software FPS cap. 0 keeps the 1 ms minimum frame period. Use com_fpsSync to follow the display instead." );
+	Cvar_SetDescription( com_maxfps, "Display FPS cap, not the live game tick rate. 0 keeps the 1 ms minimum display period. Use com_fpsSync to follow the display instead." );
 	com_fpsSync = Cvar_Get( "com_fpsSync", "0", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( com_fpsSync, "0", "1", CV_INTEGER );
 	Cvar_SetDescription( com_fpsSync, "Follow the monitor refresh rate instead of com_maxfps. Uses software pacing unless GL swap interval or Vulkan FIFO already paces frames. Not V-Sync. Falls back to com_maxfps on query failure." );
@@ -4722,7 +4834,9 @@ typedef struct {
 } timing_t;
 
 typedef struct {
-	timing_t step, interval, lock;
+	timing_t step, interval, lock, held, dispatch, server;
+	int64_t longestHold;
+	int packets, maxPackets;
 	int64_t lastStep, dropped;
 	int cmds, maxBatch, minDelta, maxDelta, ticks;
 } simulationStats_t;
@@ -4730,7 +4844,8 @@ typedef struct {
 static simulationStats_t simStats;
 static struct {
 	int64_t start, lastFrame;
-	timing_t work, wait, late, lock, poll, refresh, dispatch;
+	timing_t work, wait, late, lock, held, poll, refresh, dispatch, scene, audio;
+	int64_t longestHold;
 	int samples[2048], count, missed, packets, maxPackets;
 } frameStats;
 
@@ -4739,6 +4854,10 @@ static void Com_Sample( timing_t *s, int64_t us ) {
 	s->count++;
 	if ( us > s->peak )
 		s->peak = us;
+}
+
+void Com_RecordGameWork( qboolean audio, int64_t usec ) {
+	Com_Sample( audio ? &frameStats.audio : &frameStats.scene, usec );
 }
 
 static double Com_Mean( const timing_t *s ) {
@@ -4763,7 +4882,7 @@ static int QDECL Com_CompareFrameTime( const void *a, const void *b ) {
 	return *(const int *)a - *(const int *)b;
 }
 
-static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late, int period ) {
+static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late, int period, qboolean backendNetwork ) {
 	simulationStats_t sim;
 	int n;
 	int *samples = frameStats.samples;
@@ -4774,10 +4893,12 @@ static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late,
 		Com_Sample( &frameStats.wait, now - beforeWait );
 		Com_Sample( &frameStats.late, late );
 		Com_Sample( &frameStats.lock, com_lockWaitUs );
+		Com_Sample( &frameStats.held, com_lockHeldUs );
+		frameStats.longestHold = MAX( frameStats.longestHold, com_lockLongestUs );
 		if ( period && late >= period )
 			frameStats.missed++;
 	}
-	com_lockWaitUs = 0;
+	com_lockWaitUs = com_lockHeldUs = com_lockLongestUs = 0;
 	frameStats.lastFrame = now;
 	n = frameStats.count;
 	if ( !n || (now - frameStats.start < 1000000 && n < ARRAY_LEN( frameStats.samples )) )
@@ -4789,7 +4910,7 @@ static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late,
 	simStats.lastStep = sim.lastStep;
 	Com_UnlockEngine();
 	qsort( samples, n, sizeof( *samples ), Com_CompareFrameTime );
-	Com_Printf( "Frame (us) n:%d avg:%.0f p50:%d p95:%d p99:%d p99.9:%d max:%d missed:%d\n",
+	Com_Printf( "Game tick (us) n:%d avg:%.0f p50:%d p95:%d p99:%d p99.9:%d max:%d missed:%d\n",
 		n, Com_Mean( &frameStats.work ) + Com_Mean( &frameStats.wait ), samples[(n-1)/2],
 		samples[(n*95-1)/100], samples[(n*99-1)/100], samples[(n*999-1)/1000], samples[n-1], frameStats.missed );
 	Com_Printf( "Main (us avg/peak) work:%.0f/%.0f wait:%.0f/%.0f late:%.0f/%.0f lock:%.0f/%.0f pollGap:%.0f/%.0f refresh:%d/%.0f UDP:%d maxBatch:%d dispatch:%.0f/%.0f\n",
@@ -4800,6 +4921,14 @@ static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late,
 	Com_Printf( "Physics (us avg/peak) step:%.0f/%.0f interval:%.0f/%.0f lock:%.0f/%.0f sv:%d cmds:%d maxBatch:%d deltaMs:%d..%d droppedMs:%.0f\n",
 		Com_Mean( &sim.step ), (double)sim.step.peak, Com_Mean( &sim.interval ), (double)sim.interval.peak,
 		Com_Mean( &sim.lock ), (double)sim.lock.peak, sim.ticks, sim.cmds, sim.maxBatch, sim.minDelta, sim.maxDelta, (double)sim.dropped );
+	if ( backendNetwork || sim.packets )
+		Com_Printf( "Backend UDP:%d maxBatch:%d dispatch (us avg/peak):%.0f/%.0f\n",
+			sim.packets, sim.maxPackets, Com_Mean( &sim.dispatch ), (double)sim.dispatch.peak );
+	Com_Printf( "Game work (us avg/peak) VM+scene:%.0f/%.0f sound:%.0f/%.0f serverTick:%.0f/%.0f engineHeld main:%.0f/%.0f worker:%.0f/%.0f\n",
+		Com_Mean( &frameStats.scene ), (double)frameStats.scene.peak, Com_Mean( &frameStats.audio ), (double)frameStats.audio.peak,
+		Com_Mean( &sim.server ), (double)sim.server.peak, Com_Mean( &frameStats.held ), (double)frameStats.longestHold,
+		Com_Mean( &sim.held ), (double)sim.longestHold );
+	CL_ReportRenderQueue();
 	Com_Memset( &frameStats, 0, sizeof( frameStats ) );
 	frameStats.start = frameStats.lastFrame = now;
 }
@@ -4824,6 +4953,10 @@ static int64_t Com_PhysicsStep( void ) {
 		Com_UnlockEngine();
 		return 0;
 	}
+	if ( workerError.pending ) {
+		Com_UnlockEngine();
+		return Sys_Microseconds() + 1000;
+	}
 	com_measureLocks = com_frameStats->integer != 0;
 	start = now = Sys_Microseconds(); // timestamp after any contention
 	physics.background = gw_minimized;
@@ -4840,10 +4973,31 @@ static int64_t Com_PhysicsStep( void ) {
 			simStats.lastStep = now;
 		}
 
-		if ( com_cl_running->integer ) {
-			CL_SendCmdAt( Sys_Milliseconds() );
-			NET_StagePackets();
+		// Service live UDP on the command grid, never on a render deadline.
+		// Bound catch-up and let a waiting reader in between datagrams.
+		if ( com_isPhysics && com_cl_running->integer ) {
+			int packets = 0;
+			int64_t end = now + MIN( 1000, physics.commands.period / 4 );
+			while ( CL_ReceivePacket() ) {
+				if ( ++packets == 32 || Sys_Microseconds() >= end )
+					break;
+				Com_UnlockEngine();
+				Com_LockEngine();
+				if ( com_shuttingDown ) {
+					Com_UnlockEngine();
+					return 0;
+				}
+				if ( Sys_Microseconds() >= end )
+					break;
+			}
+			if ( com_measureLocks && packets ) {
+				simStats.packets += packets;
+				simStats.maxPackets = MAX( simStats.maxPackets, packets );
+				Com_Sample( &simStats.dispatch, Sys_Microseconds() - now );
+			}
 		}
+		if ( com_cl_running->integer )
+			CL_SendCmdAt( Sys_Milliseconds() );
 		NET_FlushPacketQueue( 0 );
 		// A tick that became due while sending is still pending. Advancing
 		// from the finish time would discard it and shift the entire grid.
@@ -4854,10 +5008,11 @@ static int64_t Com_PhysicsStep( void ) {
 	if ( !com_sv_running->integer ) {
 		physics.lastTick = 0;
 	} else {
-		Com_DrainServerLoopback();
+		if ( com_isPhysics && Com_PhysicsWorkerActive() )
+			Com_DrainServerLoopback();
 		if ( !physics.lastTick )
 			physics.lastTick = now;
-		while ( com_sv_running->integer ) {
+		while ( com_sv_running->integer && !SV_ShutdownRequested() ) {
 			int tickMsec = SV_TickMsec();
 			nextTick = physics.lastTick + tickMsec * 1000;
 			if ( nextTick > now )
@@ -4868,7 +5023,16 @@ static int64_t Com_PhysicsStep( void ) {
 				break;
 			}
 			physics.lastTick = nextTick;
-			SV_Frame( Com_ModifyMsec( tickMsec ) );
+			if ( com_measureLocks ) {
+				int64_t serverStart = Sys_Microseconds();
+				SV_Frame( Com_ModifyMsec( tickMsec ) );
+				Com_Sample( &simStats.server, Sys_Microseconds() - serverStart );
+			} else {
+				SV_Frame( Com_ModifyMsec( tickMsec ) );
+			}
+			// The worker can release the outer lock now: no server VM is on
+			// the stack, and the staged delta has its own entity/baseline data.
+			SV_FlushLocalSnapshot();
 			ticks++;
 			// Only give up the lock between actual ticks, not on every
 			// command while playing on a remote server.
@@ -4891,7 +5055,9 @@ static int64_t Com_PhysicsStep( void ) {
 		Com_Sample( &simStats.step, Sys_Microseconds() - start );
 		if ( com_isPhysics ) {
 			Com_Sample( &simStats.lock, com_lockWaitUs );
-			com_lockWaitUs = 0;
+			Com_Sample( &simStats.held, com_lockHeldUs );
+			simStats.longestHold = MAX( simStats.longestHold, com_lockLongestUs );
+			com_lockWaitUs = com_lockHeldUs = com_lockLongestUs = 0;
 		}
 	}
 	wake = physics.commands.deadline;
@@ -4927,6 +5093,10 @@ void Com_InvalidateDisplayRefresh( void ) {
 }
 
 void Com_SetSwapIntervalActive( qboolean active ) {
+	if ( CL_OnRenderThread() ) {
+		CL_RenderSwapInterval( active );
+		return;
+	}
 	glPaced = active;
 }
 
@@ -4994,7 +5164,7 @@ static void Com_PumpDuringWait( void ) {
 		Com_PhysicsStep();
 }
 
-static int Com_PaceFrame( qboolean noDelay ) {
+static int Com_PaceFrame( qboolean noDelay, qboolean backendNetwork ) {
 	int64_t beforeWait, now, late = 0;
 	int frameTime;
 	if ( com_measureLocks != (com_frameStats->integer != 0) ) {
@@ -5009,21 +5179,23 @@ static int Com_PaceFrame( qboolean noDelay ) {
 	beforeWait = Sys_Microseconds();
 	if ( noDelay ) {
 		com_pacer.rate = 0;
-		Com_PollNetwork( 0 );
+		if ( !backendNetwork )
+			Com_PollNetwork( 0 );
 		now = Sys_Microseconds();
 	} else {
 		int chunk = MAX( 1, com_yieldCPU->integer ) * 1000;
-		Frame_SetRate( &com_pacer, Com_FrameRateMilliHz(), beforeWait );
+		int rate = CL_GameTicks() ? CL_CmdFPS() * 1000 : Com_FrameRateMilliHz();
+		Frame_SetRate( &com_pacer, rate, beforeWait );
 		now = Frame_Wait( com_pacer.deadline, chunk, gw_minimized && com_physicsThread,
-			Com_PumpDuringWait, Com_PollNetwork );
+			Com_PumpDuringWait, backendNetwork ? NULL : Com_PollNetwork );
 		late = now - com_pacer.deadline;
 		Frame_Advance( &com_pacer, now );
 	}
-	// Sample both parts of the render clock before diagnostics, event
+	// Sample both parts of the game clock before diagnostics, event
 	// dispatch and contention on the engine lock can shift its phase.
 	frameTime = Sys_MillisecondsFraction( &com_frameFractionUs );
 	if ( com_measureLocks )
-		Com_ReportFrameStats( now, beforeWait, late, noDelay ? 0 : com_pacer.period );
+		Com_ReportFrameStats( now, beforeWait, late, noDelay ? 0 : com_pacer.period, backendNetwork );
 	return frameTime;
 }
 #endif
@@ -5038,6 +5210,7 @@ void Com_Frame( qboolean noDelay ) {
 	int gameMsec;
 #ifndef DEDICATED
 	int frameTime = 0;
+	qboolean backendNetwork;
 #endif
 	int	timeBeforeFirstEvents;
 	int	timeBeforeServer;
@@ -5056,6 +5229,22 @@ void Com_Frame( qboolean noDelay ) {
 	timeBeforeEvents = 0;
 	timeBeforeClient = 0;
 	timeAfter = 0;
+
+#ifndef DEDICATED
+	Com_LockEngine();
+	Com_CheckWorkerError();
+	CL_CheckRenderEvents();
+	if ( SV_ShutdownRequested() )
+		SV_Frame( 0 ); // server/client teardown belongs to the window owner
+	if ( workerLogSize ) {
+		int offset, size = workerLogSize;
+		workerLogSize = 0;
+		for ( offset = 0; offset < size; offset += (int)strlen( workerLog + offset ) + 1 )
+			Com_Printf( "%s", workerLog + offset );
+	}
+	backendNetwork = CL_RunNetworkEvents( com_physicsThread && !com_dedicated->integer );
+	Com_UnlockEngine();
+#endif
 
 	// write config file if anything changed
 #ifndef DELAY_WRITECONFIG
@@ -5079,7 +5268,7 @@ void Com_Frame( qboolean noDelay ) {
 
 #ifndef DEDICATED
 	if ( !com_dedicated->integer ) {
-		frameTime = Com_PaceFrame( noDelay );
+		frameTime = Com_PaceFrame( noDelay, backendNetwork );
 	} else {
 		com_pacer.rate = 0;
 #else
@@ -5121,8 +5310,14 @@ void Com_Frame( qboolean noDelay ) {
 
 	Cbuf_Execute();
 
-	// mess with msec if needed
-	msec = Com_ModifyMsec( realMsec );
+	// Two paced frames can share a millisecond. Do not invent elapsed
+	// client time on the short half of a 2/0 ms pair at high render rates.
+#ifndef DEDICATED
+	if ( backendNetwork && !realMsec && !noDelay && !com_fixedtime->integer && com_timescale->value == 1.0f )
+		msec = 0;
+	else
+#endif
+		msec = Com_ModifyMsec( realMsec );
 
 	//
 	// server side
@@ -5210,9 +5405,7 @@ void Com_Frame( qboolean noDelay ) {
 #endif
 
 	Com_LockEngine();
-#ifndef DEDICATED
-	NET_SetRenderBusy( qfalse );
-#else
+#ifdef DEDICATED
 	NET_FlushPacketQueue( 0 );
 #endif
 
@@ -5234,11 +5427,12 @@ void Com_Frame( qboolean noDelay ) {
 #ifdef DEDICATED
 		sv -= gameMsec;
 #else
-		// Threaded game work overlaps rendering, not the main server slice.
+		// Worker timings overlap the main slices; do not subtract them.
 		if ( !com_physicsThread )
 			sv -= gameMsec;
+		if ( !CL_RenderWorkerActive() )
+			cl -= time_frontend + time_backend;
 #endif
-		cl -= time_frontend + time_backend;
 
 		Com_Printf ("frame:%i all:%3i sv:%3i ev:%3i cl:%3i gm:%3i rf:%3i bk:%3i\n",
 					 com_frameNumber, all, sv, ev, cl, gameMsec, time_frontend, time_backend );
@@ -5249,15 +5443,9 @@ void Com_Frame( qboolean noDelay ) {
 	//
 	if ( com_showtrace->integer ) {
 
-		extern	int c_traces, c_brush_traces, c_patch_traces;
-		extern	int	c_pointcontents;
-
-		Com_Printf ("%4i traces  (%ib %ip) %4i points\n", c_traces,
-			c_brush_traces, c_patch_traces, c_pointcontents);
-		c_traces = 0;
-		c_brush_traces = 0;
-		c_patch_traces = 0;
-		c_pointcontents = 0;
+		int traces, brushes, patches, points;
+		CM_TakeTraceStats( &traces, &brushes, &patches, &points );
+		Com_Printf( "%4i traces  (%ib %ip) %4i points\n", traces, brushes, patches, points );
 	}
 
 	com_frameNumber++;

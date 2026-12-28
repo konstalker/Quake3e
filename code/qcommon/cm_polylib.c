@@ -20,14 +20,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 
-// this is only used for visualization tools in cm_ debug functions
+// Used by the serialized patch builder and debug drawing, not by traces.
 
 
 #include "cm_local.h"
 
 
-// counters are only bumped when running single threaded,
-// because they are an awful coherence problem
+// Winding callers serialize the allocator and these counters.
 static int c_active_windings;
 static int c_peak_windings;
 static int c_winding_allocs;

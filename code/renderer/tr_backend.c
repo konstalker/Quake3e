@@ -1577,7 +1577,7 @@ static const void *RB_SwapBuffers( const void *data ) {
 	backEnd.doneSurfaces = qfalse;
 	backEnd.drawConsole = qfalse;
 
-	r_anaglyphMode->modified = qfalse;
+	glState.anaglyphGeneration = r_anaglyphMode->modificationCount;
 
 	return (const void *)(cmd + 1);
 }

@@ -489,6 +489,7 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 	qboolean immediate_supported = qfalse;
 	qboolean fifo_relaxed_supported = qfalse;
 	int v;
+	VkResult res;
 
 	VK_CHECK( qvkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device, surface, &surface_caps ) );
 
@@ -515,8 +516,17 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 	// determine present mode and swapchain image count
 	VK_CHECK(qvkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, &present_mode_count, NULL));
 
-	present_modes = (VkPresentModeKHR *) ri.Malloc( present_mode_count * sizeof( VkPresentModeKHR ) );
-	VK_CHECK(qvkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, &present_mode_count, present_modes));
+	// Also used when the display worker recreates a swapchain. Do not
+	// allocate temporary enumerations in the engine's shared zone.
+	present_modes = malloc( present_mode_count * sizeof( *present_modes ) );
+	if ( !present_modes )
+		ri.Error( ERR_FATAL, "vk_create_swapchain: could not allocate present modes" );
+	res = qvkGetPhysicalDeviceSurfacePresentModesKHR( physical_device, surface, &present_mode_count, present_modes );
+	if ( res != VK_SUCCESS ) {
+		free( present_modes );
+		VK_CHECK( res );
+		return;
+	}
 
 	if ( verbose ) {
 		ri.Printf( PRINT_ALL, "...presentation modes:" );
@@ -536,7 +546,7 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 		ri.Printf( PRINT_ALL, "\n" );
 	}
 
-	ri.Free( present_modes );
+	free( present_modes );
 
 	if ( ( v = ri.Cvar_VariableIntegerValue( "r_swapInterval" ) ) != 0 ) {
 		if ( v == 2 && mailbox_supported )
@@ -5244,7 +5254,7 @@ void vk_create_post_process_pipeline( int program_index, uint32_t width, uint32_
 	set_shader_stage_desc( shader_stages+0, VK_SHADER_STAGE_VERTEX_BIT, vk.modules.gamma_vs, "main" );
 	set_shader_stage_desc( shader_stages+1, VK_SHADER_STAGE_FRAGMENT_BIT, fsmodule, "main" );
 
-	frag_spec_data.gamma = 1.0 / (r_gamma->value);
+	frag_spec_data.gamma = 1.0 / r_gammaValue;
 	frag_spec_data.overbright = (float)(1 << tr.overbrightBits);
 	frag_spec_data.greyscale = r_greyscale->value;
 	frag_spec_data.bloom_threshold = r_bloom_threshold->value;
@@ -7370,7 +7380,7 @@ static qboolean vk_find_screenmap_drawsurfs( void )
 #define UINT64_MAX 0xFFFFFFFFFFFFFFFFULL
 #endif
 
-void vk_begin_frame( void )
+qboolean vk_begin_frame( void )
 {
 	VkCommandBufferBeginInfo begin_info;
 	VkResult res;
@@ -7378,7 +7388,7 @@ void vk_begin_frame( void )
 	int64_t start, acquireUsec;
 
 	if ( vk.frame_count++ ) // might happen during stereo rendering
-		return;
+		return qtrue;
 
 #ifdef USE_UPLOAD_QUEUE
 	vk_flush_staging_buffer( qtrue );
@@ -7433,6 +7443,12 @@ _retry:
 		}
 		if ( timing )
 			RB_AddGPUWait( &backEnd.gpuStats.acquire, acquireUsec );
+		if ( res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR ) {
+			// A window can disappear while acquire is in progress. A timeout
+			// has no image or signaled semaphore to submit with this frame.
+			vk.frame_count = 0;
+			return qfalse;
+		}
 		vk.cmd->swapchain_image_acquired = qtrue;
 	}
 
@@ -7443,7 +7459,7 @@ _retry:
 
 	VK_CHECK( qvkBeginCommandBuffer( vk.cmd->command_buffer, &begin_info ) );
 
-	if ( vk.swapchain_images_inited[ vk.cmd->swapchain_image_index ] == qfalse ) {
+	if ( vk.cmd->swapchain_image_acquired && !vk.swapchain_images_inited[ vk.cmd->swapchain_image_index ] ) {
 		// perform initial swapchain image layout transition
 		vk.swapchain_images_inited[ vk.cmd->swapchain_image_index ] = qtrue;
 		record_image_layout_transition( vk.cmd->command_buffer, vk.swapchain_images[ vk.cmd->swapchain_image_index ],
@@ -7500,6 +7516,7 @@ _retry:
 
 	// other stats
 	vk.stats.push_size = 0;
+	return qtrue;
 }
 
 
@@ -7571,7 +7588,7 @@ void vk_end_frame( void )
 			qvkCmdDraw( vk.cmd->command_buffer, 4, 1, 0, 0 );
 		}
 
-		if ( !ri.CL_IsMinimized() )
+		if ( vk.cmd->swapchain_image_acquired )
 		{
 			vk_end_render_pass();
 
@@ -7597,7 +7614,7 @@ void vk_end_frame( void )
 	submit_info.pNext = NULL;
 	submit_info.commandBufferCount = 1;
 	submit_info.pCommandBuffers = &vk.cmd->command_buffer;
-	if ( !ri.CL_IsMinimized() ) {
+	if ( vk.cmd->swapchain_image_acquired ) {
 #ifdef USE_UPLOAD_QUEUE
 		if ( vk.image_uploaded != VK_NULL_HANDLE ) {
 			waits[0] = vk.cmd->image_acquired;
@@ -7663,7 +7680,7 @@ void vk_present_frame( void )
 	int timing;
 	int64_t start;
 
-	if ( ri.CL_IsMinimized() || !vk.cmd->swapchain_image_acquired ) {
+	if ( !vk.cmd->swapchain_image_acquired ) {
 		return;
 	}
 

@@ -257,7 +257,7 @@ void ARB_SetupLightParams( void )
 	dl = tess.light;
 
 	if ( !glConfig.deviceSupportsGamma && !fboEnabled )
-		VectorScale( dl->color, 2 * powf( r_intensity->value, r_gamma->value ), lightRGB );
+		VectorScale( dl->color, 2 * powf( r_intensity->value, r_gammaValue ), lightRGB );
 	else
 		VectorCopy( dl->color, lightRGB );
 
@@ -1971,7 +1971,7 @@ void R_BloomScreen( void )
 void FBO_PostProcess( void )
 {
 	const float obScale = 1 << tr.overbrightBits;
-	const float gamma = 1.0f / r_gamma->value;
+	const float gamma = 1.0f / r_gammaValue;
 	const float w = glConfig.vidWidth;
 	const float h = glConfig.vidHeight;
 	qboolean minimized;

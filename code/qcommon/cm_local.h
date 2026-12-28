@@ -24,6 +24,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "qcommon.h"
 #include "cm_polylib.h"
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define CM_THREAD_LOCAL __declspec(thread)
+#else
+#define CM_THREAD_LOCAL __thread
+#endif
+
 #define	MAX_SUBMODELS			256
 #define	BOX_MODEL_HANDLE		255
 #define CAPSULE_MODEL_HANDLE	254
@@ -96,10 +103,6 @@ typedef struct {
 	int			numLeafSurfaces;
 } cLeaf_t;
 
-typedef struct cmodel_s {
-	vec3_t		mins, maxs;
-	cLeaf_t		leaf;			// submodels don't reference the main tree
-} cmodel_t;
 
 typedef struct {
 	cplane_t	*plane;
@@ -113,15 +116,28 @@ typedef struct {
 	vec3_t		bounds[2];
 	int			numsides;
 	cbrushside_t	*sides;
-	int			checkcount;		// to avoid repeated testings
 } cbrush_t;
 
 
+typedef struct cmodel_s {
+	vec3_t		mins, maxs;
+	cLeaf_t		leaf;			// submodels don't reference the main tree
+	const cbrush_t *tempBrush;	// the temporary hull isn't part of the BSP
+} cmodel_t;
+
+
 typedef struct {
-	int			checkcount;				// to avoid repeated testings
+	cmodel_t	model;
+	cbrush_t	brush;
+	cbrushside_t sides[6];
+	cplane_t	planes[12];
+} cmBoxHull_t;
+
+
+typedef struct {
 	int			surfaceFlags;
 	int			contents;
-	struct patchCollide_s	*pc;
+	const struct patchCollide_s	*pc;
 } cPatch_t;
 
 
@@ -176,7 +192,6 @@ typedef struct {
 	cPatch_t	**surfaces;			// non-patches will be NULL
 
 	int			floodvalid;
-	int			checkcount;					// incremented on each trace
 
 	unsigned int checksum;
 } clipMap_t;
@@ -187,11 +202,90 @@ typedef struct {
 #define	SURFACE_CLIP_EPSILON	(0.125)
 
 extern	clipMap_t	cm;
+extern	uint64_t	cm_mapGeneration;	// advanced only at the map lifetime barrier
 extern	int			c_pointcontents;
 extern	int			c_traces, c_brush_traces, c_patch_traces;
 extern	cvar_t		*cm_noAreas;
-extern	cvar_t		*cm_noCurves;
-extern	cvar_t		*cm_playerCurveClip;
+
+static ID_INLINE void CM_AddTraceStat( int *counter, int count ) {
+#if defined(_MSC_VER)
+	_InterlockedExchangeAdd( (volatile long *)counter, count );
+#else
+	__atomic_fetch_add( counter, count, __ATOMIC_RELAXED );
+#endif
+}
+
+// Only world BSP leaves can share references. Keep small queries on the
+// stack and spill once to a dense bitset sized by the loaded map.
+typedef struct {
+	unsigned	key;
+	uint32_t	bits;
+} cmVisitBlock_t;
+
+typedef struct {
+	uint32_t	*dense;
+	unsigned	brushWords, numWords;
+	unsigned	count;
+	cmVisitBlock_t local[64];
+} cmVisited_t;
+
+static ID_INLINE void CM_InitVisited( cmVisited_t *visited, qboolean patches ) {
+	visited->dense = NULL;
+	visited->brushWords = ((unsigned)cm.numBrushes + 31) >> 5;
+	visited->numWords = visited->brushWords;
+	if ( patches ) {
+		visited->numWords += ((unsigned)cm.numSurfaces + 31) >> 5;
+	}
+	visited->count = 0;
+	Com_Memset( visited->local, 0, sizeof( visited->local ) );
+}
+
+static ID_INLINE void CM_FreeVisited( cmVisited_t *visited ) {
+	if ( visited->dense ) {
+		free( visited->dense );
+	}
+}
+
+void CM_ExpandVisited( cmVisited_t *visited );
+
+static ID_INLINE qboolean CM_AlreadyVisited( cmVisited_t *visited, unsigned index, qboolean patch ) {
+	unsigned key;
+	uint32_t bit, *bits;
+	qboolean already;
+
+	if ( !visited ) {
+		return qfalse; // inline models have unique references
+	}
+	key = (index >> 5) + (patch ? visited->brushWords : 0);
+	bit = 1u << (index & 31);
+
+	if ( visited->dense ) {
+		bits = &visited->dense[key];
+	} else {
+		const unsigned mask = ARRAY_LEN( visited->local ) - 1;
+		uint32_t hash = key * 0x9e3779b9u;
+		unsigned slot = (hash ^ (hash >> 16)) & mask;
+		cmVisitBlock_t *block;
+
+		while ( visited->local[slot].bits && visited->local[slot].key != key ) {
+			slot = (slot + 1) & mask;
+		}
+		block = &visited->local[slot];
+		bits = &block->bits;
+		if ( !block->bits ) {
+			if ( visited->count == ARRAY_LEN( visited->local ) / 2 ) {
+				CM_ExpandVisited( visited );
+				bits = &visited->dense[key];
+			} else {
+				visited->count++;
+				block->key = key;
+			}
+		}
+	}
+	already = (*bits & bit) != 0;
+	*bits |= bit;
+	return already;
+}
 
 // cm_test.c
 
@@ -217,6 +311,9 @@ typedef struct {
 	qboolean	isPoint;	// optimized case
 	trace_t		trace;		// returned from trace call
 	sphere_t	sphere;		// sphere for oriendted capsule collision
+	cmVisited_t *visited;
+	unsigned	options;
+	int			numBrushTraces, numPatchTraces;
 } traceWork_t;
 
 typedef struct leafList_s {
@@ -224,20 +321,25 @@ typedef struct leafList_s {
 	int		maxcount;
 	qboolean	overflowed;
 	int		*list;
+	cbrush_t **brushList;
+	cmVisited_t *visited;
 	vec3_t	bounds[2];
 	int		lastLeaf;		// for overflows where each leaf can't be stored individually
 	void	(*storeLeafs)( struct leafList_s *ll, int nodenum );
 } leafList_t;
 
 
+// The returned brush pointers refer to read-only map storage.
 int CM_BoxBrushes( const vec3_t mins, const vec3_t maxs, cbrush_t **list, int listsize );
 
 void CM_StoreLeafs( leafList_t *ll, int nodenum );
-void CM_StoreBrushes( leafList_t *ll, int nodenum );
-
 void CM_BoxLeafnums_r( leafList_t *ll, int nodenum );
+void CM_AngleVectors( const vec3_t angles, vec3_t forward, vec3_t right, vec3_t up );
+void CM_FloodAreaConnections( void );
 
-cmodel_t	*CM_ClipHandleToModel( clipHandle_t handle );
+const cmodel_t *CM_ClipHandleToModel( clipHandle_t handle );
+void CM_InitBoxHull( cmBoxHull_t *hull );
+void CM_SetBoxHullBounds( cmBoxHull_t *hull, const vec3_t mins, const vec3_t maxs );
 qboolean CM_BoundsIntersect( const vec3_t mins, const vec3_t maxs, const vec3_t mins2, const vec3_t maxs2 );
 qboolean CM_BoundsIntersectPoint( const vec3_t mins, const vec3_t maxs, const vec3_t point );
 

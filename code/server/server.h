@@ -394,6 +394,11 @@ void SV_WriteFrameToClient( client_t *client, msg_t *msg );
 void SV_SendMessageToClient( msg_t *msg, client_t *client );
 void SV_SendClientMessages( void );
 void SV_SendClientSnapshot( client_t *client );
+#ifndef DEDICATED
+// Called after SV_Frame by the physics step, with the outermost engine lock held.
+void SV_FlushLocalSnapshot( void );
+void SV_InvalidateLocalSnapshot( void );
+#endif
 
 void SV_InitSnapshotStorage( void );
 void SV_IssueNewSnapshot( void );

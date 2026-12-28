@@ -133,11 +133,9 @@ R_BoxSurfaces_r
 
 =================
 */
-static void R_BoxSurfaces_r(mnode_t *node, vec3_t mins, vec3_t maxs, surfaceType_t **list, int listsize, int *listlength, vec3_t dir) {
-
-	int			s, c;
-	msurface_t	*surf;
-	int *mark;
+static void R_BoxSurfaces_r( const mnode_t *node, vec3_t mins, vec3_t maxs, const msurface_t **list, int listsize, int *listlength, vec3_t dir ) {
+	int			s, c, i;
+	const int	*mark;
 
 	// do the tail recursion in a loop
 	while ( node->contents == -1 ) {
@@ -152,43 +150,33 @@ static void R_BoxSurfaces_r(mnode_t *node, vec3_t mins, vec3_t maxs, surfaceType
 		}
 	}
 
-	// add the individual surfaces
 	mark = tr.world->marksurfaces + node->firstmarksurface;
-	c = node->nummarksurfaces;
-	while (c--) {
-		int *surfViewCount;
-		//
-		if (*listlength >= listsize) break;
-		//
-		surfViewCount = &tr.world->surfacesViewCount[*mark];
-		surf = tr.world->surfaces + *mark;
-		// check if the surface has NOIMPACT or NOMARKS set
+	for ( c = 0; c < node->nummarksurfaces && *listlength < listsize; c++ ) {
+		msurface_t *surf = tr.world->surfaces + mark[c];
+
 		if ( ( surf->shader->surfaceFlags & ( SURF_NOIMPACT | SURF_NOMARKS ) )
 			|| ( surf->shader->contentFlags & CONTENTS_FOG ) ) {
-			*surfViewCount = tr.viewCount;
+			continue;
 		}
-		// extra check for surfaces to avoid list overflows
-		else if (*(surf->data) == SF_FACE) {
-			// the face plane should go through the box
-			s = BoxOnPlaneSide( mins, maxs, &surf->cullinfo.plane );
-			if (s == 1 || s == 2) {
-				*surfViewCount = tr.viewCount;
-			} else if (DotProduct(surf->cullinfo.plane.normal, dir) > -0.5) {
-			// don't add faces that make sharp angles with the projection direction
-				*surfViewCount = tr.viewCount;
+		if ( *surf->data == SF_FACE ) {
+			cplane_t *plane = &surf->cullinfo.plane;
+			s = BoxOnPlaneSide( mins, maxs, plane );
+			if ( s == 1 || s == 2 || DotProduct( plane->normal, dir ) > -0.5 ) {
+				continue;
+			}
+		} else if ( *surf->data != SF_GRID && *surf->data != SF_TRIANGLES ) {
+			continue;
+		}
+
+		// Surfaces can span leaves. Deduplicate locally, not with the renderer's view stamps.
+		for ( i = 0; i < *listlength; i++ ) {
+			if ( list[i] == surf ) {
+				break;
 			}
 		}
-		else if (*(surf->data) != SF_GRID &&
-			 *(surf->data) != SF_TRIANGLES)
-			*surfViewCount = tr.viewCount;
-		// check the viewCount because the surface may have
-		// already been added if it spans multiple leafs
-		if (*surfViewCount != tr.viewCount) {
-			*surfViewCount = tr.viewCount;
-			list[*listlength] = surf->data;
-			(*listlength)++;
+		if ( i == *listlength ) {
+			list[(*listlength)++] = surf;
 		}
-		mark++;
 	}
 }
 
@@ -261,7 +249,7 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 				   int maxPoints, vec3_t pointBuffer, int maxFragments, markFragment_t *fragmentBuffer ) {
 	int				numsurfaces, numPlanes;
 	int				i, j, k, m, n;
-	surfaceType_t	*surfaces[64];
+	const msurface_t *surfaces[64];
 	vec3_t			mins, maxs;
 	int				returnedFragments;
 	int				returnedPoints;
@@ -281,10 +269,6 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 		return 0;
 	}
 
-	//increment view count for double check prevention
-	tr.viewCount++;
-
-	//
 	VectorNormalize2( projection, projectionDir );
 	// find all the brushes that are to be considered
 	ClearBounds( mins, maxs );
@@ -318,18 +302,17 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 	numPlanes = numPoints + 2;
 
 	numsurfaces = 0;
-	R_BoxSurfaces_r(tr.world->nodes, mins, maxs, surfaces, 64, &numsurfaces, projectionDir);
-	//assert(numsurfaces <= 64);
-	//assert(numsurfaces != 64);
+	R_BoxSurfaces_r( tr.world->nodes, mins, maxs, surfaces, ARRAY_LEN( surfaces ), &numsurfaces, projectionDir );
 
 	returnedPoints = 0;
 	returnedFragments = 0;
 
 	for ( i = 0 ; i < numsurfaces ; i++ ) {
+		surfaceType_t *data = surfaces[i]->data;
 
-		if (*surfaces[i] == SF_GRID) {
+		if ( *data == SF_GRID ) {
 
-			cv = (srfBspSurface_t *) surfaces[i];
+			cv = (srfBspSurface_t *) data;
 			for ( m = 0 ; m < cv->height - 1 ; m++ ) {
 				for ( n = 0 ; n < cv->width - 1 ; n++ ) {
 					// We triangulate the grid and chop all triangles within
@@ -414,9 +397,9 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 				}
 			}
 		}
-		else if (*surfaces[i] == SF_FACE) {
+		else if ( *data == SF_FACE ) {
 
-			srfBspSurface_t *surf = ( srfBspSurface_t * ) surfaces[i];
+			srfBspSurface_t *surf = (srfBspSurface_t *) data;
 
 			// check the normal of this face
 			if (DotProduct(surf->cullPlane.normal, projectionDir) > -0.5) {
@@ -442,9 +425,9 @@ int R_MarkFragments( int numPoints, const vec3_t *points, const vec3_t projectio
 				}
 			}
 		}
-		else if(*surfaces[i] == SF_TRIANGLES && r_marksOnTriangleMeshes->integer) {
+		else if ( *data == SF_TRIANGLES && r_marksOnTriangleMeshes->integer ) {
 
-			srfBspSurface_t *surf = (srfBspSurface_t *) surfaces[i];
+			srfBspSurface_t *surf = (srfBspSurface_t *) data;
 
 			for(k = 0, tri = surf->indexes; k < surf->numIndexes; k += 3, tri += 3)
 			{

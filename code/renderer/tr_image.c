@@ -1354,14 +1354,20 @@ static void R_CreateBuiltinImages( void ) {
 }
 
 
+qboolean RE_CanSetColorMappingsAsync( void ) {
+	// FBO rendering can still program a linear hardware ramp. Use the
+	// platform capability, not the shader gamma mode in glConfig.
+	return tr.registered && !gls.deviceSupportsGamma;
+}
+
+
 /*
 ===============
 R_SetColorMappings
 ===============
 */
-void R_SetColorMappings( void ) {
+void R_UpdateColorMappings( float g ) {
 	int		i, j;
-	float	g;
 	int		inf;
 	int		shift;
 	qboolean applyGamma;
@@ -1413,7 +1419,7 @@ void R_SetColorMappings( void ) {
 	tr.identityLight = 1.0f / ( 1 << tr.overbrightBits );
 	tr.identityLightByte = 255 * tr.identityLight;
 
-	g = r_gamma->value;
+	r_gammaValue = g;
 
 	shift = tr.overbrightBits;
 
@@ -1455,6 +1461,10 @@ void R_SetColorMappings( void ) {
 	}
 }
 
+
+void R_SetColorMappings( void ) {
+	R_UpdateColorMappings( r_gamma->value );
+}
 
 /*
 ===============
@@ -1630,6 +1640,21 @@ static char *CommaParse( const char **data_p ) {
 }
 
 
+qboolean R_FindRegisteredSkin( const char *name, qhandle_t *result ) {
+	qhandle_t hSkin;
+
+	for ( hSkin = 1; hSkin < tr.numSkins; hSkin++ ) {
+		const skin_t *skin = tr.skins[hSkin];
+		if ( !Q_stricmp( skin->name, name ) ) {
+			*result = skin->numSurfaces == 0 ? 0 : hSkin;
+			return qtrue;
+		}
+	}
+
+	return qfalse;
+}
+
+
 /*
 ===============
 RE_RegisterSkin
@@ -1660,15 +1685,8 @@ qhandle_t RE_RegisterSkin( const char *name ) {
 	}
 
 
-	// see if the skin is already loaded
-	for ( hSkin = 1; hSkin < tr.numSkins ; hSkin++ ) {
-		skin = tr.skins[hSkin];
-		if ( !Q_stricmp( skin->name, name ) ) {
-			if( skin->numSurfaces == 0 ) {
-				return 0;		// default skin
-			}
-			return hSkin;
-		}
+	if ( R_FindRegisteredSkin( name, &hSkin ) ) {
+		return hSkin;
 	}
 
 	// allocate a new skin
@@ -1676,7 +1694,7 @@ qhandle_t RE_RegisterSkin( const char *name ) {
 		ri.Printf( PRINT_WARNING, "WARNING: RE_RegisterSkin( '%s' ) MAX_SKINS hit\n", name );
 		return 0;
 	}
-	tr.numSkins++;
+	hSkin = tr.numSkins++;
 	skin = ri.Hunk_Alloc( sizeof( skin_t ), h_low );
 	tr.skins[hSkin] = skin;
 	Q_strncpyz( skin->name, name, sizeof( skin->name ) );

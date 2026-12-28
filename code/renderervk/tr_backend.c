@@ -1440,7 +1440,8 @@ static const void *RB_DrawBuffer( const void *data ) {
 	cmd = (const drawBufferCommand_t *)data;
 
 #ifdef USE_VULKAN
-	vk_begin_frame();
+	if ( !vk_begin_frame() )
+		return NULL;
 
 	tess.depthRange = DEPTH_RANGE_NORMAL;
 
@@ -1802,6 +1803,10 @@ void RB_ExecuteRenderCommands( const void *data ) {
 			break;
 		case RC_DRAW_BUFFER:
 			data = RB_DrawBuffer( data );
+			if ( !data ) {
+				backEnd.pc.msec = ri.Milliseconds() - backEnd.pc.msec;
+				return;
+			}
 			break;
 		case RC_SWAP_BUFFERS:
 			data = RB_SwapBuffers( data );

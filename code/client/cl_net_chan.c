@@ -61,7 +61,7 @@ static void CL_Netchan_Encode( msg_t *msg ) {
 	msg->bit = sbit;
 	msg->readcount = srdc;
         
-	string = (byte *)clc.serverCommands[ reliableAcknowledge & (MAX_RELIABLE_COMMANDS-1) ];
+	string = (byte *)clc.serverCommands[ reliableAcknowledge & CL_SERVER_COMMAND_MASK ];
 	index = 0;
 	//
 	key = clc.challenge ^ serverId ^ messageAcknowledge;

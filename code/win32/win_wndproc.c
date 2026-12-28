@@ -739,7 +739,7 @@ LRESULT WINAPI MainWndProc( HWND hWnd, UINT uMsg, WPARAM  wParam, LPARAM lParam 
 			if ( gw_active ) {
 				SetGameDisplaySettings();
 				if ( re.SetColorMappings )
-					re.SetColorMappings();
+					CL_RequestColorMappings();
 			} else {
 				// don't restore gamma if we have multiple monitors
 				if ( glw_state.monitorCount <= 1 || gw_minimized )
@@ -757,7 +757,7 @@ LRESULT WINAPI MainWndProc( HWND hWnd, UINT uMsg, WPARAM  wParam, LPARAM lParam 
 		} else {
 			if ( gw_active ) {
 				if ( re.SetColorMappings )
-					re.SetColorMappings();
+					CL_RequestColorMappings();
 			} else {
 				GLW_RestoreGamma();
 			}

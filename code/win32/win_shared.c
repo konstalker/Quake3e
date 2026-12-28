@@ -107,11 +107,16 @@ void Sys_SleepUs( int usec )
 
 /*
 ================
-Sys_CreateMutex / Sys_CreateThread (Win32)
+Sys_CreateMutex / Sys_CreateWake / Sys_CreateThread (Win32)
 ================
 */
 struct sysMutex_s {
 	CRITICAL_SECTION	cs;
+};
+
+struct sysWake_s {
+	HANDLE	handle;
+	HANDLE	timer;
 };
 
 struct sysThread_s {
@@ -146,6 +151,101 @@ void Sys_UnlockMutex( sysMutex_t *m ) {
 	LeaveCriticalSection( &m->cs );
 }
 
+sysWake_t *Sys_CreateWake( void ) {
+	sysWake_t	*w;
+
+	w = malloc( sizeof( *w ) );
+	if ( !w ) {
+		return NULL;
+	}
+	w->handle = CreateEvent( NULL, FALSE, FALSE, NULL );
+	if ( !w->handle ) {
+		free( w );
+		return NULL;
+	}
+	// A single consumer can reuse this optional timer for the life of the wake.
+	w->timer = Sys_CreateSleepTimer();
+	return w;
+}
+
+void Sys_SignalWake( sysWake_t *w ) {
+	SetEvent( w->handle );
+}
+
+static void Sys_WaitWithSentMessages( HANDLE handle ) {
+	// Vulkan WSI (and some GL drivers) sends messages to the HWND owner.
+	// Dispatch sent messages without running the normal input/command pump
+	// inside a renderer startup or shutdown barrier.
+	while ( MsgWaitForMultipleObjectsEx( 1, &handle, INFINITE, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE ) == WAIT_OBJECT_0 + 1 ) {
+		MSG msg;
+		PeekMessage( &msg, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE );
+	}
+}
+
+void Sys_WaitWake( sysWake_t *w ) {
+	Sys_WaitWithSentMessages( w->handle );
+}
+
+static void Sys_CloseWakeTimer( sysWake_t *w ) {
+	if ( w->timer ) {
+		CloseHandle( w->timer );
+		w->timer = NULL;
+	}
+}
+
+qboolean Sys_WaitWakeUntil( sysWake_t *w, int64_t deadlineUs ) {
+	for ( ;; ) {
+		int64_t now = Sys_Microseconds();
+		int64_t left;
+		DWORD result;
+
+		if ( deadlineUs <= now )
+			return WaitForSingleObject( w->handle, 0 ) == WAIT_OBJECT_0 ? qtrue : qfalse;
+
+		// Bound both the relative timer and the millisecond fallback without
+		// turning a large finite deadline into an INFINITE timeout.
+		left = MIN( deadlineUs - now, ((int64_t)INFINITE - 1) * 1000 );
+		if ( w->timer ) {
+			LARGE_INTEGER due;
+
+			due.QuadPart = -left * 10; // relative, in 100 ns units
+			if ( SetWaitableTimer( w->timer, &due, 0, NULL, NULL, FALSE ) ) {
+				// If both are signaled, prefer the auto-reset wake event.
+				HANDLE handles[2] = { w->handle, w->timer };
+				result = WaitForMultipleObjects( 2, handles, FALSE, INFINITE );
+				if ( result == WAIT_OBJECT_0 ) {
+					if ( !CancelWaitableTimer( w->timer ) )
+						Sys_CloseWakeTimer( w );
+					return qtrue;
+				}
+				if ( result == WAIT_OBJECT_0 + 1 )
+					continue; // Check the absolute deadline after the timer fires.
+			}
+
+			// If the timer fails, keep waiting on the event without recreating it.
+			Sys_CloseWakeTimer( w );
+			continue;
+		}
+
+		result = WaitForSingleObject( w->handle, (DWORD)((left + 999) / 1000) );
+		if ( result != WAIT_TIMEOUT )
+			return result == WAIT_OBJECT_0 ? qtrue : qfalse;
+	}
+}
+
+void Sys_WaitWakeTimeout( sysWake_t *w, int usec ) {
+	if ( usec > 0 )
+		Sys_WaitWakeUntil( w, Sys_Microseconds() + usec );
+}
+
+void Sys_DestroyWake( sysWake_t *w ) {
+	if ( w ) {
+		Sys_CloseWakeTimer( w );
+		CloseHandle( w->handle );
+		free( w );
+	}
+}
+
 static DWORD WINAPI Sys_ThreadMain( void *arg ) {
 	sysThread_t *t = arg;
 	int result = t->func( t->data );
@@ -174,7 +274,7 @@ sysThread_t *Sys_CreateThread( const char *name, sysThreadFunc_t func, void *dat
 
 void Sys_WaitThread( sysThread_t *t ) {
 	if ( t ) {
-		WaitForSingleObject( t->handle, INFINITE );
+		Sys_WaitWithSentMessages( t->handle );
 		CloseHandle( t->handle );
 		free( t );
 	}

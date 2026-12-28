@@ -58,11 +58,12 @@ CL_GetUserCmd
 ====================
 */
 static qboolean CL_GetUserCmd( int cmdNumber, usercmd_t *ucmd ) {
-	int age = (int)((unsigned)cl.cmdNumber - cmdNumber);
+	int head = cl.draw.active ? cl.draw.cmdNumber : cl.cmdNumber;
+	int age = (int)((unsigned)head - cmdNumber);
 
 	// can't return anything that we haven't created yet
 	if ( age < 0 ) {
-		Com_Error( ERR_DROP, "CL_GetUserCmd: cmdNumber (%i) > cl.cmdNumber (%i)", cmdNumber, cl.cmdNumber );
+		Com_Error( ERR_DROP, "CL_GetUserCmd: cmdNumber (%i) > cl.cmdNumber (%i)", cmdNumber, head );
 	}
 
 	// the usercmd has been overwritten in the wrapping
@@ -71,7 +72,7 @@ static qboolean CL_GetUserCmd( int cmdNumber, usercmd_t *ucmd ) {
 		return qfalse;
 	}
 
-	*ucmd = cl.cmds[ cmdNumber & CL_CMD_MASK ];
+	*ucmd = (cl.draw.active ? cl.draw.cmds : cl.cmds)[cmdNumber & CL_CMD_MASK];
 
 	return qtrue;
 }
@@ -83,7 +84,7 @@ CL_GetCurrentCmdNumber
 ====================
 */
 static int CL_GetCurrentCmdNumber( void ) {
-	return cl.cmdNumber;
+	return cl.draw.active ? cl.draw.cmdNumber : cl.cmdNumber;
 }
 
 
@@ -93,8 +94,9 @@ CL_GetCurrentSnapshotNumber
 ====================
 */
 static void CL_GetCurrentSnapshotNumber( int *snapshotNumber, int *serverTime ) {
-	*snapshotNumber = cl.snap.messageNum;
-	*serverTime = cl.snap.serverTime;
+	const clSnapshot_t *snap = cl.draw.active ? &cl.draw.snap : &cl.snap;
+	*snapshotNumber = snap->messageNum;
+	*serverTime = snap->serverTime;
 }
 
 
@@ -104,31 +106,21 @@ CL_GetSnapshot
 ====================
 */
 static qboolean CL_GetSnapshot( int snapshotNumber, snapshot_t *snapshot ) {
-	clSnapshot_t	*clSnap;
-	int				i, count;
-
-	if ( cl.snap.messageNum - snapshotNumber < 0 ) {
-		Com_Error( ERR_DROP, "CL_GetSnapshot: snapshotNumber (%i) > cl.snapshot.messageNum (%i)", snapshotNumber, cl.snap.messageNum );
+	const clSnapshotPayload_t *payload;
+	const clSnapshot_t *clSnap;
+	qboolean pinned = cl.draw.active;
+	int count;
+	int head = pinned ? cl.draw.snap.messageNum : cl.snap.messageNum;
+	if ( (int)((unsigned)head - snapshotNumber) < 0 ) {
+		Com_Error( ERR_DROP, "CL_GetSnapshot: snapshotNumber (%i) > cl.snapshot.messageNum (%i)", snapshotNumber, head );
 	}
 
-	// if the frame has fallen out of the circular buffer, we can't return it
-	if ( cl.snap.messageNum - snapshotNumber >= PACKET_BACKUP ) {
+	payload = CL_GetSnapshotPayload( snapshotNumber, pinned );
+	if ( !payload )
 		return qfalse;
-	}
+	clSnap = &payload->snap;
 
-	// if the frame is not valid, we can't return it
-	clSnap = &cl.snapshots[snapshotNumber & PACKET_MASK];
-	if ( !clSnap->valid ) {
-		return qfalse;
-	}
-
-	// if the entities in the frame have fallen out of their
-	// circular buffer, we can't return it
-	if ( cl.parseEntitiesNum - clSnap->parseEntitiesNum >= MAX_PARSE_ENTITIES ) {
-		return qfalse;
-	}
-
-	// write the snapshot
+	// Copy out to the legacy VM ABI, never exposing the engine's payload.
 	snapshot->snapFlags = clSnap->snapFlags;
 	snapshot->serverCommandSequence = clSnap->serverCommandNum;
 	snapshot->ping = clSnap->ping;
@@ -137,14 +129,13 @@ static qboolean CL_GetSnapshot( int snapshotNumber, snapshot_t *snapshot ) {
 	snapshot->ps = clSnap->ps;
 	count = clSnap->numEntities;
 	if ( count > MAX_ENTITIES_IN_SNAPSHOT ) {
+		Com_LockEngine();
 		Com_DPrintf( "CL_GetSnapshot: truncated %i entities to %i\n", count, MAX_ENTITIES_IN_SNAPSHOT );
+		Com_UnlockEngine();
 		count = MAX_ENTITIES_IN_SNAPSHOT;
 	}
 	snapshot->numEntities = count;
-	for ( i = 0 ; i < count ; i++ ) {
-		snapshot->entities[i] =
-			cl.parseEntities[ ( clSnap->parseEntitiesNum + i ) & (MAX_PARSE_ENTITIES-1) ];
-	}
+	Com_Memcpy( snapshot->entities, payload->entities, count * sizeof( entityState_t ) );
 
 	// FIXME: configstring changes and server commands!!!
 
@@ -248,7 +239,7 @@ static qboolean CL_GetServerCommand( int serverCommandNumber ) {
 	int argc, index;
 
 	// if we have irretrievably lost a reliable command, drop the connection
-	if ( clc.serverCommandSequence - serverCommandNumber >= MAX_RELIABLE_COMMANDS ) {
+	if ( clc.serverCommandSequence - serverCommandNumber >= CL_SERVER_COMMANDS ) {
 		// when a demo record was started after the client got a whole bunch of
 		// reliable commands then the client never got those first reliable commands
 		if ( clc.demoplaying ) {
@@ -264,7 +255,7 @@ static qboolean CL_GetServerCommand( int serverCommandNumber ) {
 		return qfalse;
 	}
 
-	index = serverCommandNumber & ( MAX_RELIABLE_COMMANDS - 1 );
+	index = serverCommandNumber & CL_SERVER_COMMAND_MASK;
 	s = clc.serverCommands[ index ];
 	clc.lastExecutedServerCommand = serverCommandNumber;
 
@@ -330,7 +321,9 @@ rescan:
 		// reparse the string, because Con_ClearNotify() may have done another Cmd_TokenizeString()
 		Cmd_TokenizeString( s );
 		Com_Memset( cl.cmds, 0, sizeof( cl.cmds ) );
+		Com_Memset( cl.draw.cmds, 0, sizeof( cl.draw.cmds ) );
 		Com_Memset( &cl.cmdTiming, 0, sizeof( cl.cmdTiming ) );
+		Com_Memset( &cl.draw.cmdTiming, 0, sizeof( cl.draw.cmdTiming ) );
 		Com_Memset( &cl.mouse, 0, sizeof( cl.mouse ) );
 		CL_ResetInterpolation();
 		// Keep the cgame's sequence number, but never resend cleared slots.
@@ -378,6 +371,8 @@ static void CL_CM_LoadMap( const char *mapname ) {
 	int		checksum;
 	void	*buf;
 
+	// A queued draw may still be using the world's visibility data.
+	CL_SyncRenderer();
 	Hunk_AllocPreference( h_low );
 
 	buf = CM_LoadMap( mapname, 1, &checksum );
@@ -511,6 +506,21 @@ static void CL_UpdatePmoveCvar( vmCvar_t *cv, int handle ) {
 	}
 }
 
+static unsigned CL_CgameTraceOptions( void ) {
+	// The non-concurrent VM path already holds the engine lock.
+	return cl.draw.active ? cl.draw.traceOptions : CM_GetTraceOptions();
+}
+
+static qboolean CL_SkipRenderMotion( void ) {
+	if ( !CL_RenderDrawSkipped() )
+		return qfalse;
+
+	// Discard this tick's submissions, not the last rendered samples.
+	renderMotion.count = 0;
+	renderMotion.collecting = qfalse;
+	return qtrue;
+}
+
 static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 	switch( args[0] ) {
 	case CG_PRINT:
@@ -624,16 +634,14 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 	case CG_CM_TRANSFORMEDPOINTCONTENTS:
 		return CM_TransformedPointContents( VMA(1), args[2], VMA(3), VMA(4) );
 	case CG_CM_BOXTRACE:
-		CM_BoxTrace( VMA(1), VMA(2), VMA(3), VMA(4), VMA(5), args[6], args[7], /*int capsule*/ qfalse );
-		return 0;
 	case CG_CM_CAPSULETRACE:
-		CM_BoxTrace( VMA(1), VMA(2), VMA(3), VMA(4), VMA(5), args[6], args[7], /*int capsule*/ qtrue );
+		CM_BoxTraceWithOptions( VMA(1), VMA(2), VMA(3), VMA(4), VMA(5), args[6], args[7],
+			args[0] == CG_CM_CAPSULETRACE, CL_CgameTraceOptions() );
 		return 0;
 	case CG_CM_TRANSFORMEDBOXTRACE:
-		CM_TransformedBoxTrace( VMA(1), VMA(2), VMA(3), VMA(4), VMA(5), args[6], args[7], VMA(8), VMA(9), /*int capsule*/ qfalse );
-		return 0;
 	case CG_CM_TRANSFORMEDCAPSULETRACE:
-		CM_TransformedBoxTrace( VMA(1), VMA(2), VMA(3), VMA(4), VMA(5), args[6], args[7], VMA(8), VMA(9), /*int capsule*/ qtrue );
+		CM_TransformedBoxTraceWithOptions( VMA(1), VMA(2), VMA(3), VMA(4), VMA(5), args[6], args[7], VMA(8), VMA(9),
+			args[0] == CG_CM_TRANSFORMEDCAPSULETRACE, CL_CgameTraceOptions() );
 		return 0;
 	case CG_CM_MARKFRAGMENTS:
 		VM_CHECKBOUNDS3( cgvm, args[2], args[1], sizeof( vec3_t ) );
@@ -688,14 +696,21 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		re.ClearScene();
 		return 0;
 	case CG_R_ADDREFENTITYTOSCENE:
-		CL_SubmitEntity( VMA(1), qfalse );
+	case CG_R_ADDREFENTITYTOSCENE2:
+		CL_SubmitEntity( VMA(1), args[0] == CG_R_ADDREFENTITYTOSCENE2 );
 		return 0;
 	case CG_R_ADDPOLYTOSCENE:
-		re.AddPolyToScene( args[1], args[2], VMA(3), 1 );
+	case CG_R_ADDPOLYSTOSCENE: {
+		int verts = args[2];
+		int num = args[0] == CG_R_ADDPOLYTOSCENE ? 1 : args[4];
+		if ( !args[1] || verts <= 0 || num <= 0 )
+			return 0;
+		if ( verts > INT_MAX / num )
+			Com_Error( ERR_DROP, "CG_R_ADDPOLYSTOSCENE: too many vertices" );
+		VM_CHECKBOUNDS3( cgvm, args[3], verts * num, sizeof( polyVert_t ) );
+		re.AddPolyToScene( args[1], verts, VMA(3), num );
 		return 0;
-	case CG_R_ADDPOLYSTOSCENE:
-		re.AddPolyToScene( args[1], args[2], VMA(3), args[4] );
-		return 0;
+	}
 	case CG_R_LIGHTFORPOINT:
 		return re.LightForPoint( VMA(1), VMA(2), VMA(3), VMA(4) );
 	case CG_R_ADDLIGHTTOSCENE:
@@ -847,10 +862,6 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		return re.inPVS( VMA(1), VMA(2) );
 
 	// engine extensions
-	case CG_R_ADDREFENTITYTOSCENE2:
-		CL_SubmitEntity( VMA(1), qtrue );
-		return 0;
-
 	case CG_R_ADDLINEARLIGHTTOSCENE:
 		re.AddLinearLightToScene( VMA(1), VMA(2), VMF(3), VMF(4), VMF(5), VMF(6) );
 		return 0;
@@ -880,6 +891,88 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 }
 
 
+// Only draw traps over pinned history, immutable world data or private state
+// may run unlocked. The main thread owns cgvm and the map lifetime; the server
+// VM still takes the engine lock, including for area portals and botlib.
+static intptr_t CL_DispatchCgameCall( intptr_t *args ) {
+	intptr_t result;
+	if ( (args[0] == CG_R_ADDREFENTITYTOSCENE || args[0] == CG_R_ADDREFENTITYTOSCENE2 ||
+		args[0] == CG_R_RENDERSCENE) && CL_SkipRenderMotion() )
+		return 0;
+	if ( !cl.draw.active )
+		return CL_CgameSystemCalls( args );
+
+	switch ( args[0] ) {
+	// Immutable draw heads and payloads, and thread-local command tokens.
+	case CG_GETCURRENTSNAPSHOTNUMBER:
+	case CG_GETSNAPSHOT:
+	case CG_GETCURRENTCMDNUMBER:
+	case CG_GETUSERCMD:
+	case CG_ARGC:
+	case CG_ARGV:
+	case CG_ARGS:
+	// Collision queries share BSP/vis only; temporary hulls are per thread.
+	case CG_CM_NUMINLINEMODELS:
+	case CG_CM_INLINEMODEL:
+	case CG_CM_TEMPBOXMODEL:
+	case CG_CM_TEMPCAPSULEMODEL:
+	case CG_CM_POINTCONTENTS:
+	case CG_CM_TRANSFORMEDPOINTCONTENTS:
+	case CG_CM_BOXTRACE:
+	case CG_CM_CAPSULETRACE:
+	case CG_CM_TRANSFORMEDBOXTRACE:
+	case CG_CM_TRANSFORMEDCAPSULETRACE:
+	case CG_CM_MARKFRAGMENTS:
+	case CG_R_INPVS:
+	// Pure operations on this VM's memory, or the system clock.
+	case TRAP_MEMSET:
+	case TRAP_MEMCPY:
+	case TRAP_STRNCPY:
+	case TRAP_SIN:
+	case TRAP_COS:
+	case TRAP_ATAN2:
+	case TRAP_SQRT:
+	case CG_FLOOR:
+	case CG_CEIL:
+	case CG_TESTPRINTINT:
+	case CG_TESTPRINTFLOAT:
+	case CG_ACOS:
+	case CG_SNAPVECTOR:
+	case CG_MILLISECONDS:
+		return CL_CgameSystemCalls( args );
+	case CG_R_ADDREFENTITYTOSCENE:
+	case CG_R_ADDREFENTITYTOSCENE2:
+		// The non-overflow path only copies into the main-thread queue.
+		if ( renderMotion.collecting && renderMotion.count < ARRAY_LEN( renderMotion.queue ) )
+			return CL_CgameSystemCalls( args );
+		// fall through
+	case CG_R_CLEARSCENE:
+	case CG_R_ADDPOLYTOSCENE:
+	case CG_R_ADDPOLYSTOSCENE:
+	case CG_R_ADDLIGHTTOSCENE:
+	case CG_R_ADDADDITIVELIGHTTOSCENE:
+	case CG_R_ADDLINEARLIGHTTOSCENE:
+	case CG_R_RENDERSCENE:
+	case CG_R_SETCOLOR:
+	case CG_R_DRAWSTRETCHPIC:
+		// No graphics-only syscall needs to contend with the local server
+		// just to reach a discarded draw proxy.
+		if ( CL_RenderDrawSkipped() )
+			return 0;
+		break;
+	default:
+		break;
+	}
+
+	// Live engine state: cvars (including reads), FS/allocators, commands,
+	// bot/parser state, input, sound and the synchronous renderer fallback.
+	// CG_R_RENDERSCENE also reads live cvars during view interpolation.
+	Com_LockEngine();
+	result = CL_CgameSystemCalls( args );
+	Com_UnlockEngine();
+	return result;
+}
+
 /*
 ====================
 CL_DllSyscall
@@ -897,9 +990,9 @@ static intptr_t QDECL CL_DllSyscall( intptr_t arg, ... ) {
 		args[ i ] = va_arg( ap, intptr_t );
 	va_end( ap );
 
-	return CL_CgameSystemCalls( args );
+	return CL_DispatchCgameCall( args );
 #else
-	return CL_CgameSystemCalls( &arg );
+	return CL_DispatchCgameCall( &arg );
 #endif
 }
 
@@ -948,7 +1041,7 @@ void CL_InitCGame( void ) {
 			interpret = VMI_COMPILED;
 	}
 
-	cgvm = VM_Create( VM_CGAME, CL_CgameSystemCalls, CL_DllSyscall, interpret );
+	cgvm = VM_Create( VM_CGAME, CL_DispatchCgameCall, CL_DllSyscall, interpret );
 	if ( !cgvm ) {
 		Com_Error( ERR_DROP, "VM_Create on cgame failed" );
 	}
@@ -1017,9 +1110,16 @@ CL_CGameRendering
 =====================
 */
 void CL_CGameRendering( stereoFrame_t stereo ) {
-	CL_BeginInterpolation();
-	VM_Call( cgvm, 3, CG_DRAW_ACTIVE_FRAME, cl.serverTime, stereo, clc.demoplaying );
-	if ( renderMotion.collecting ) {
+	qboolean concurrent = cl.draw.active, demo = clc.demoplaying;
+	int serverTime = cl.serverTime;
+	if ( !CL_SkipRenderMotion() )
+		CL_BeginInterpolation();
+	if ( concurrent )
+		Com_UnlockEngine();
+	VM_Call( cgvm, 3, CG_DRAW_ACTIVE_FRAME, serverTime, stereo, demo );
+	if ( concurrent )
+		Com_LockEngine();
+	if ( !CL_SkipRenderMotion() && renderMotion.collecting ) {
 		CL_FlushEntities();
 		CL_ResetInterpolation();
 		renderMotion.collecting = qfalse;
@@ -1228,10 +1328,26 @@ void CL_SetCGameTime( void ) {
 		return;
 	}
 
-	if ( cl.snap.serverTime - cl.oldFrameServerTime < 0 ) {
+	if ( (int)((unsigned)cl.snap.serverTime - cl.oldFrameServerTime) < 0 ) {
 		Com_Error( ERR_DROP, "cl.snap.serverTime < cl.oldFrameServerTime" );
 	}
 	cl.oldFrameServerTime = cl.snap.serverTime;
+
+	// Network time is disciplined on receipt, not once per rendered frame.
+	// Use the same monotonic epoch as the UDP stamp, even on sub-ms frames.
+	if ( cl.snapshotClock.valid && !clc.demoplaying && !com_sv_running->integer &&
+		com_timescale->value == 1.0f && !Cvar_VariableIntegerValue( "fixedtime" ) && !CL_VideoRecording() ) {
+		int time = CL_SampleSnapshotTime( &cl.snapshotClock, com_frameTime );
+		cl.serverTimeDelta = (int)((unsigned)time - cls.realtime);
+		time = (int)((unsigned)time - CL_TimeNudge());
+		if ( (int)((unsigned)time - cl.oldServerTime) >= 0 )
+			cl.oldServerTime = time;
+		cl.serverTime = cl.oldServerTime;
+		if ( cl.newSnapshots && cl_showTimeDelta->integer )
+			Com_Printf( "%i ", cl.serverTimeDelta );
+		cl.newSnapshots = cl.extrapolatedSnapshot = qfalse;
+		return;
+	}
 
 	// get our current view of time
 	demoFreezed = clc.demoplaying && com_timescale->value == 0.0f;

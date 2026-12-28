@@ -21,6 +21,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "server.h"
+#ifndef DEDICATED
+#include "../client/client.h"
+
+static uint64_t sv_localSnapshotEpoch;
+
+void SV_InvalidateLocalSnapshot( void ) {
+	++sv_localSnapshotEpoch;
+}
+#endif
 
 
 /*
@@ -52,8 +61,9 @@ SV_EmitPacketEntities
 Writes a delta update of an entityState_t list to the message.
 =============
 */
-static void SV_EmitPacketEntities( const clientSnapshot_t *from, const clientSnapshot_t *to, msg_t *msg ) {
-	entityState_t	*oldent, *newent;
+static void SV_EmitPacketEntities( const clientSnapshot_t *from, const clientSnapshot_t *to,
+		const entityState_t *baselines, msg_t *msg ) {
+	const entityState_t	*oldent, *newent;
 	int		oldindex, newindex;
 	int		oldnum, newnum;
 	int		from_num_entities;
@@ -96,7 +106,8 @@ static void SV_EmitPacketEntities( const clientSnapshot_t *from, const clientSna
 
 		if ( newnum < oldnum ) {
 			// this is a new entity, send it from the baseline
-			MSG_WriteDeltaEntity (msg, &sv.svEntities[newnum].baseline, newent, qtrue );
+			const entityState_t *baseline = baselines ? &baselines[newindex] : &sv.svEntities[newnum].baseline;
+			MSG_WriteDeltaEntity( msg, baseline, newent, qtrue );
 			newindex++;
 			continue;
 		}
@@ -115,44 +126,35 @@ static void SV_EmitPacketEntities( const clientSnapshot_t *from, const clientSna
 
 /*
 ==================
-SV_WriteSnapshotToClient
+SV_SelectSnapshotDelta
 ==================
 */
-static void SV_WriteSnapshotToClient( client_t *client, msg_t *msg ) {
-	const clientSnapshot_t	*oldframe;
-	const clientSnapshot_t	*frame;
-	int					lastframe;
-	int					i;
-	int					snapFlags;
+static const clientSnapshot_t *SV_SelectSnapshotDelta( const client_t *client, int *lastframe ) {
+	const clientSnapshot_t *oldframe;
 
-	// this is the snapshot we are creating
-	frame = &client->frames[ client->netchan.outgoingSequence & PACKET_MASK ];
-
-	// try to use a previous frame as the source for delta compressing the snapshot
+	*lastframe = 0;
 	if ( client->state != CS_ACTIVE || !client->deltaActive || client->deltaStart - client->messageAcknowledge > 0 ) {
-		// client is asking for a retransmit
-		oldframe = NULL;
-		lastframe = 0;
-	} else if ( client->netchan.outgoingSequence - client->messageAcknowledge >= (PACKET_BACKUP - 3) ) {
-		// client hasn't gotten a good message through in a long time
+		return NULL;
+	}
+	if ( client->netchan.outgoingSequence - client->messageAcknowledge >= (PACKET_BACKUP - 3) ) {
 		if ( com_developer->integer ) {
 			Com_Printf( S_COLOR_DEVEL "%s: Delta request from out of date packet.\n", client->name );
 		}
-		oldframe = NULL;
-		lastframe = 0;
-	} else {
-		// we have a valid snapshot to delta from
-		oldframe = &client->frames[ client->messageAcknowledge & PACKET_MASK ];
-		lastframe = client->netchan.outgoingSequence - client->messageAcknowledge;
-		// we may refer on outdated frame
-		if ( oldframe->frameNum - svs.lastValidFrame < 0 ) {
-			Com_DPrintf( "%s: Delta request from out of date frame.\n", client->name );
-			oldframe = NULL;
-			lastframe = 0;
-		} else {
-			client->deltaStart = client->messageAcknowledge; // adjust delta range
-		}
+		return NULL;
 	}
+
+	oldframe = &client->frames[ client->messageAcknowledge & PACKET_MASK ];
+	if ( oldframe->frameNum - svs.lastValidFrame < 0 ) {
+		Com_DPrintf( "%s: Delta request from out of date frame.\n", client->name );
+		return NULL;
+	}
+	*lastframe = client->netchan.outgoingSequence - client->messageAcknowledge;
+	return oldframe;
+}
+
+
+static void SV_WriteSnapshotHeader( const client_t *client, const clientSnapshot_t *frame, int lastframe, msg_t *msg ) {
+	int snapFlags;
 
 	MSG_WriteByte( msg, svc_snapshot );
 
@@ -190,6 +192,30 @@ static void SV_WriteSnapshotToClient( client_t *client, msg_t *msg ) {
 	// send over the areabits
 	MSG_WriteByte (msg, frame->areabytes);
 	MSG_WriteData (msg, frame->areabits, frame->areabytes);
+}
+
+
+static void SV_WriteSnapshotDelta( const clientSnapshot_t *oldframe, const clientSnapshot_t *frame,
+		const entityState_t *baselines, int padPackets, msg_t *msg ) {
+	int i;
+
+	MSG_WriteDeltaPlayerstate( msg, oldframe ? &oldframe->ps : NULL, &frame->ps );
+	SV_EmitPacketEntities( oldframe, frame, baselines, msg );
+
+	for ( i = 0; i < padPackets; i++ ) {
+		MSG_WriteByte( msg, svc_nop );
+	}
+}
+
+
+static void SV_WriteSnapshotToClient( client_t *client, const clientSnapshot_t *frame, msg_t *msg ) {
+	int lastframe;
+	const clientSnapshot_t *oldframe = SV_SelectSnapshotDelta( client, &lastframe );
+
+	if ( oldframe ) {
+		client->deltaStart = client->messageAcknowledge;
+	}
+	SV_WriteSnapshotHeader( client, frame, lastframe, msg );
 
 	// don't send any changes to zombies
 	if ( client->state <= CS_ZOMBIE ) {
@@ -201,22 +227,7 @@ static void SV_WriteSnapshotToClient( client_t *client, msg_t *msg ) {
 		return;
 	}
 
-	// delta encode the playerstate
-	if ( oldframe ) {
-		MSG_WriteDeltaPlayerstate( msg, &oldframe->ps, &frame->ps );
-	} else {
-		MSG_WriteDeltaPlayerstate( msg, NULL, &frame->ps );
-	}
-
-	// delta encode the entities
-	SV_EmitPacketEntities (oldframe, frame, msg);
-
-	// padding for rate debugging
-	if ( sv_padPackets->integer ) {
-		for ( i = 0 ; i < sv_padPackets->integer ; i++ ) {
-			MSG_WriteByte (msg, svc_nop);
-		}
-	}
+	SV_WriteSnapshotDelta( oldframe, frame, NULL, sv_padPackets->integer, msg );
 }
 
 
@@ -589,17 +600,14 @@ currently doesn't.
 For viewing through other player's eyes, clent can be something other than client->gentity
 =============
 */
-static void SV_BuildClientSnapshot( client_t *client ) {
+static void SV_BuildClientSnapshot( const client_t *client, clientSnapshot_t *frame ) {
 	vec3_t						org;
-	clientSnapshot_t			*frame;
 	snapshotEntityNumbers_t		entityNumbers;
 	int							i, cl;
 	svEntity_t					*svEnt;
 	int							clientNum;
 	playerState_t				*ps;
 
-	// this is the frame we are creating
-	frame = &client->frames[ client->netchan.outgoingSequence & PACKET_MASK ];
 	cl = client - svs.clients;
 
 	// clear everything in this snapshot
@@ -698,49 +706,246 @@ void SV_SendMessageToClient( msg_t *msg, client_t *client )
 }
 
 
+static void SV_BeginSnapshotMessage( client_t *client, msg_t *msg, byte *buffer ) {
+	MSG_Init( msg, buffer, MAX_MSGLEN );
+	msg->allowoverflow = qtrue;
+	MSG_WriteLong( msg, client->lastClientCommand );
+	SV_UpdateServerCommandsToClient( client, msg );
+}
+
+
+static void SV_TransmitSnapshotMessage( client_t *client, msg_t *msg ) {
+	if ( msg->overflowed ) {
+		Com_Printf( "WARNING: msg overflowed for %s\n", client->name );
+		MSG_Clear( msg );
+	}
+	SV_SendMessageToClient( msg, client );
+}
+
+
 /*
 =======================
 SV_SendClientSnapshot
 
 Also called by SV_FinalMessage
-
 =======================
 */
 void SV_SendClientSnapshot( client_t *client ) {
-	byte		msg_buf[ MAX_MSGLEN_BUF ];
-	msg_t		msg;
+	byte msg_buf[ MAX_MSGLEN_BUF ];
+	msg_t msg;
+	clientSnapshot_t *frame = &client->frames[ client->netchan.outgoingSequence & PACKET_MASK ];
 
-	// build the snapshot
-	SV_BuildClientSnapshot( client );
-
-	// bots need to have their snapshots build, but
-	// the query them directly without needing to be sent
+	SV_BuildClientSnapshot( client, frame );
 	if ( client->netchan.remoteAddress.type == NA_BOT ) {
+		return; // bots query the frame directly
+	}
+
+	SV_BeginSnapshotMessage( client, &msg, msg_buf );
+	SV_WriteSnapshotToClient( client, frame, &msg );
+	SV_TransmitSnapshotMessage( client, &msg );
+}
+
+
+#ifndef DEDICATED
+typedef struct {
+	qboolean pending, hasBase;
+	uint64_t epoch;
+	int slot, serverId, restartedServerId, serverTime, frameTime;
+	int sequence, incomingSequence, lastConnectTime;
+	int messageAck, reliableAck, reliableSequence, lastClientCommand;
+	int deltaStart, lastSnapshotTime, padPackets;
+	qboolean deltaActive, rateDelayed;
+	clientSnapshot_t frame, base;
+	int entityIndices[MAX_SNAPSHOT_ENTITIES];
+	entityState_t entities[MAX_SNAPSHOT_ENTITIES];
+	entityState_t baseEntities[MAX_SNAPSHOT_ENTITIES];
+	entityState_t baselines[MAX_SNAPSHOT_ENTITIES]; // indexed by entity's position in frame
+	msg_t msg;
+	byte buffer[MAX_MSGLEN_BUF];
+} localSnapshot_t;
+
+// Only the physics worker touches the job. Other threads can retire it by
+// changing the epoch, without touching storage the encoder is using.
+static localSnapshot_t sv_localSnapshot;
+
+static qboolean SV_LocalSnapshotEnabled( void ) {
+	return Com_OnPhysicsThread() && Com_PhysicsWorkerActive() && com_sv_running->integer &&
+		com_cl_running->integer && !com_dedicated->integer && !SV_ShutdownRequested() &&
+		sv.state == SS_GAME && !sv.restarting && svs.snapshotEntities && svs.numSnapshotEntities > 0 &&
+		sv_packetdelay->integer <= 0 && CL_GameTicks() && !clc.demorecording &&
+		clc.netchan.remoteAddress.type == NA_LOOPBACK;
+}
+
+static qboolean SV_LocalSnapshotClientReady( const client_t *client ) {
+	return client->state == CS_ACTIVE && client->gamestateAck == GSA_ACKED && client->gentity &&
+		!client->oldServerTime && !client->downloading && !client->downloadName[0] &&
+		client->netchan.remoteAddress.type == NA_LOOPBACK && client->netchan.sock == NS_SERVER &&
+		client->netchan.qport == (clc.netchan.qport & 0xffff) &&
+		!client->netchan.unsentFragments && !client->netchan_start_queue &&
+		client->messageAcknowledge >= 0 && client->messageAcknowledge < client->netchan.outgoingSequence;
+}
+
+static qboolean SV_FreezeSnapshotEntities( const clientSnapshot_t *from, clientSnapshot_t *to,
+		entityState_t *entities, int *indices ) {
+	int i, last = -1;
+
+	if ( from->num_entities < 0 || from->num_entities > MAX_SNAPSHOT_ENTITIES ) {
+		return qfalse;
+	}
+	to->num_entities = from->num_entities;
+	for ( i = 0; i < from->num_entities; i++ ) {
+		const entityState_t *ent = from->ents[i];
+		// Validate the merge inputs before they can reach MSG outside the lock.
+		if ( !ent || ent->number <= last || ent->number >= MAX_GENTITIES ) {
+			return qfalse;
+		}
+		last = ent->number;
+		if ( indices ) {
+			indices[i] = ent - svs.snapshotEntities; // from the common frame just built
+		}
+		entities[i] = *ent;
+		to->ents[i] = &entities[i];
+	}
+	return qtrue;
+}
+
+static qboolean SV_StageLocalSnapshot( client_t *client ) {
+	localSnapshot_t *job = &sv_localSnapshot;
+	const clientSnapshot_t *base;
+	int i, oldindex, lastframe;
+
+	if ( client->netchan.remoteAddress.type != NA_LOOPBACK || !SV_LocalSnapshotEnabled() ||
+		!SV_LocalSnapshotClientReady( client ) || (job->pending && job->epoch == sv_localSnapshotEpoch) ) {
+		return qfalse;
+	}
+	// Do not defer across another producer into the same NS_CLIENT loopback ring.
+	for ( i = 0; i < sv.maxclients; i++ ) {
+		const client_t *other = &svs.clients[i];
+		if ( other != client && other->state != CS_FREE && other->netchan.remoteAddress.type == NA_LOOPBACK ) {
+			return qfalse;
+		}
+	}
+
+	job->pending = qfalse;
+	SV_BuildClientSnapshot( client, &job->frame );
+	base = SV_SelectSnapshotDelta( client, &lastframe );
+	job->hasBase = base != NULL;
+	job->base.num_entities = 0;
+	if ( base ) {
+		job->base.frameNum = base->frameNum;
+		job->base.ps = base->ps;
+		if ( !SV_FreezeSnapshotEntities( base, &job->base, job->baseEntities, NULL ) ) {
+			return qfalse;
+		}
+	}
+	if ( !SV_FreezeSnapshotEntities( &job->frame, &job->frame, job->entities, job->entityIndices ) ) {
+		return qfalse;
+	}
+
+	// Only entities missing from the delta base will consult a baseline.
+	for ( i = 0, oldindex = 0; i < job->frame.num_entities; i++ ) {
+		int number = job->entities[i].number;
+		while ( oldindex < job->base.num_entities && job->baseEntities[oldindex].number < number ) {
+			oldindex++;
+		}
+		if ( oldindex == job->base.num_entities || job->baseEntities[oldindex].number != number ) {
+			job->baselines[i] = sv.svEntities[number].baseline;
+		}
+	}
+
+	// Freeze the header and reliable command strings directly into the private bitstream.
+	SV_BeginSnapshotMessage( client, &job->msg, job->buffer );
+	SV_WriteSnapshotHeader( client, &job->frame, lastframe, &job->msg );
+	job->epoch = sv_localSnapshotEpoch;
+	job->slot = client - svs.clients;
+	job->serverId = sv.serverId;
+	job->restartedServerId = sv.restartedServerId;
+	job->serverTime = sv.time;
+	job->frameTime = svs.time;
+	job->sequence = client->netchan.outgoingSequence;
+	job->incomingSequence = client->netchan.incomingSequence;
+	job->lastConnectTime = client->lastConnectTime;
+	job->messageAck = client->messageAcknowledge;
+	job->reliableAck = client->reliableAcknowledge;
+	job->reliableSequence = client->reliableSequence;
+	job->lastClientCommand = client->lastClientCommand;
+	job->deltaStart = client->deltaStart;
+	job->deltaActive = client->deltaActive;
+	job->lastSnapshotTime = client->lastSnapshotTime;
+	job->rateDelayed = client->rateDelayed;
+	job->padPackets = sv_padPackets->integer;
+	job->pending = qtrue;
+	return qtrue;
+}
+
+static client_t *SV_RevalidateLocalSnapshot( const localSnapshot_t *job ) {
+	client_t *client;
+
+	if ( job->epoch != sv_localSnapshotEpoch || !SV_LocalSnapshotEnabled() ||
+		job->serverId != sv.serverId || job->restartedServerId != sv.restartedServerId ||
+		job->serverTime != sv.time || job->frameTime != svs.time ||
+		!svs.clients || job->slot < 0 || job->slot >= sv.maxclients || !svs.currFrame ||
+		svs.currFrame->frameNum != job->frame.frameNum ) {
+		return NULL;
+	}
+	client = &svs.clients[job->slot];
+	if ( !SV_LocalSnapshotClientReady( client ) || client->lastConnectTime != job->lastConnectTime ||
+		client->netchan.outgoingSequence != job->sequence || client->netchan.incomingSequence != job->incomingSequence ||
+		client->messageAcknowledge != job->messageAck || client->reliableAcknowledge != job->reliableAck ||
+		client->reliableSequence != job->reliableSequence || client->lastClientCommand != job->lastClientCommand ||
+		client->deltaStart != job->deltaStart || client->deltaActive != job->deltaActive ||
+		client->lastSnapshotTime != job->lastSnapshotTime || client->rateDelayed != job->rateDelayed ) {
+		return NULL;
+	}
+	if ( job->hasBase && (job->base.frameNum < svs.lastValidFrame ||
+		client->frames[job->messageAck & PACKET_MASK].frameNum != job->base.frameNum) ) {
+		return NULL;
+	}
+	return client;
+}
+
+void SV_FlushLocalSnapshot( void ) {
+	localSnapshot_t *job = &sv_localSnapshot;
+	client_t *client;
+	clientSnapshot_t *frame;
+	int i;
+
+	if ( !Com_OnPhysicsThread() || !job->pending ) {
+		return;
+	}
+	job->pending = qfalse;
+	if ( !SV_RevalidateLocalSnapshot( job ) ) {
 		return;
 	}
 
-	MSG_Init( &msg, msg_buf, MAX_MSGLEN );
-	msg.allowoverflow = qtrue;
+	// The caller owns the outermost acquisition. No live frame, client,
+	// baseline or cvar is read while the lock is released.
+	Com_UnlockEngine();
+	SV_WriteSnapshotDelta( job->hasBase ? &job->base : NULL, &job->frame, job->baselines, job->padPackets, &job->msg );
+	Com_LockEngine();
 
-	// NOTE, MRE: all server->client messages now acknowledge
-	// let the client know which reliable clientCommands we have received
-	MSG_WriteLong( &msg, client->lastClientCommand );
-
-	// (re)send any reliable server commands
-	SV_UpdateServerCommandsToClient( client, &msg );
-
-	// send over all the relevant entityState_t
-	// and the playerState_t
-	SV_WriteSnapshotToClient( client, &msg );
-
-	// check for overflow
-	if ( msg.overflowed ) {
-		Com_Printf( "WARNING: msg overflowed for %s\n", client->name );
-		MSG_Clear( &msg );
+	client = SV_RevalidateLocalSnapshot( job );
+	if ( !client ) {
+		return;
 	}
 
-	SV_SendMessageToClient( &msg, client );
+	frame = &client->frames[job->sequence & PACKET_MASK];
+	frame->frameNum = job->frame.frameNum;
+	frame->ps = job->frame.ps;
+	frame->areabytes = job->frame.areabytes;
+	Com_Memcpy( frame->areabits, job->frame.areabits, sizeof( frame->areabits ) );
+	frame->num_entities = job->frame.num_entities;
+	for ( i = 0; i < frame->num_entities; i++ ) {
+		frame->ents[i] = &svs.snapshotEntities[job->entityIndices[i]];
+	}
+	if ( job->hasBase ) {
+		client->deltaStart = job->messageAck;
+	}
+	SV_TransmitSnapshotMessage( client, &job->msg );
+	client->lastSnapshotTime = svs.time;
+	client->rateDelayed = qfalse;
 }
+#endif // !DEDICATED
 
 
 /*
@@ -791,6 +996,11 @@ void SV_SendClientMessages( void )
 			continue;
 		}
 
+#ifndef DEDICATED
+		if ( SV_StageLocalSnapshot( c ) ) {
+			continue; // send and account for this one after SV_Frame returns
+		}
+#endif
 		// generate and send a new message
 		SV_SendClientSnapshot( c );
 		c->lastSnapshotTime = svs.time;

@@ -118,10 +118,12 @@ void MSG_WriteDeltaUsercmdKey( msg_t *msg, int key, const usercmd_t *from, const
 void MSG_ReadDeltaUsercmdKey( msg_t *msg, int key, const usercmd_t *from, usercmd_t *to );
 
 void MSG_WriteDeltaEntity( msg_t *msg, const entityState_t *from, const entityState_t *to, qboolean force );
-void MSG_ReadDeltaEntity( msg_t *msg, const entityState_t *from, entityState_t *to, int number );
+// Snapshot decoders use the caller's debug setting and report bad fields
+// without tearing down a connection that may already have been replaced.
+qboolean MSG_ReadDeltaEntity( msg_t *msg, const entityState_t *from, entityState_t *to, int number, int showNet );
 
 void MSG_WriteDeltaPlayerstate( msg_t *msg, const playerState_t *from, const playerState_t *to );
-void MSG_ReadDeltaPlayerstate( msg_t *msg, const playerState_t *from, playerState_t *to );
+qboolean MSG_ReadDeltaPlayerstate( msg_t *msg, const playerState_t *from, playerState_t *to, int showNet );
 
 void MSG_ReportChangeVectors_f( void );
 
@@ -215,10 +217,8 @@ const char	*NET_AdrToStringwPort( const netadr_t *a );
 int         NET_StringToAdr( const char *s, netadr_t *a, netadrtype_t family );
 #ifndef DEDICATED
 qboolean	NET_GetLoopPacket( netsrc_t sock, netadr_t *net_from, msg_t *net_message );
-// Hand off nonblocking reads under the engine lock. Dispatch stays on main.
-void		NET_SetRenderBusy( qboolean busy );
-void		NET_ClearInbox( void );
-void		NET_StagePackets( void );
+// One nonblocking read for the remote gameplay worker.
+qboolean	NET_GetClientPacket( netadr_t *from, msg_t *msg );
 int			NET_PollFrame( int timeout, int64_t deadline, int64_t *dispatchUs );
 #endif
 #ifdef USE_IPV6
@@ -508,6 +508,9 @@ typedef void (*xcommand_t) (void);
 void	Cmd_Init( void );
 
 void	Cmd_AddCommand( const char *cmd_name, xcommand_t function );
+#ifndef DEDICATED
+void	Cmd_AddRendererCommand( const char *cmd_name, xcommand_t function );
+#endif
 // called by the init functions of other parts of the program to
 // register commands and functions to call for them.
 // The cmd_name is referenced later, so it should not be in temp memory
@@ -1194,8 +1197,28 @@ void CL_Shutdown( const char *finalmsg, qboolean quit );
 void CL_Frame( int msec, int realMsec );
 void CL_SendCmdAt( int now ); // fixed-step commands through now (Sys_Milliseconds domain)
 int CL_CmdFPS( void );
+qboolean CL_GameTicks( void );
+qboolean Com_OnPhysicsThread( void );
+qboolean Com_PhysicsWorkerActive( void );
+qboolean Com_MeasureGameWork( void );
+void Com_RecordGameWork( qboolean audio, int64_t usec );
+qboolean CL_RenderDrawSkipped( void );
+qboolean CL_QueueRenderGamma( const cvar_t *var, const char *value );
+void CL_DeferRenderCvar( const char *name, const char *value, qboolean force );
+void CL_SyncRenderer( void );
+void CL_ForceSyncFrame( void );
+void CL_AbortRender( void );
+void CL_CheckRenderEvents( void );
+void CL_ReportRenderQueue( void );
+void CL_RenderSwapInterval( qboolean active );
+qboolean CL_OnRenderThread( void );
+qboolean CL_RenderWorkerActive( void );
+void CL_RenderLog( const char *text );
+void CL_RequestColorMappings( void );
+void NORETURN CL_RenderError( errorParm_t code, const char *message );
 
 void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta );
+void Com_CheckWorkerError( void );
 qboolean CL_GameCommand( void );
 void CL_KeyEvent (int key, qboolean down, unsigned time);
 
@@ -1207,6 +1230,9 @@ void CL_MouseEvent( int dx, int dy, int time );
 void CL_JoystickEvent( int axis, int value, int time );
 
 void CL_PacketEvent( const netadr_t *from, msg_t *msg );
+qboolean CL_RunNetworkEvents( qboolean threaded );
+qboolean CL_ReceivePacket( void );
+void CL_ResetNetworkEvents( void );
 
 void CL_ConsolePrint( const char *text );
 
@@ -1257,6 +1283,10 @@ qboolean CL_GameSwitch( void );
 void SV_Init( void );
 void SV_Shutdown( const char *finalmsg );
 void SV_Frame( int msec );
+#ifndef DEDICATED
+void SV_FlushLocalSnapshot( void ); // called by the worker with its outermost engine lock
+#endif
+qboolean SV_ShutdownRequested( void );
 void SV_TrackCvarChanges( void );
 void SV_PacketEvent( const netadr_t *from, msg_t *msg );
 int SV_FrameMsec( void );
@@ -1399,6 +1429,13 @@ int Com_FrameRateMilliHz( void );
 #endif
 
 // platform thread/mutex primitives (unix_shared.c / win_shared.c)
+typedef struct sysWake_s sysWake_t;
+sysWake_t *Sys_CreateWake( void );
+void Sys_SignalWake( sysWake_t *w );
+void Sys_WaitWake( sysWake_t *w );
+void Sys_WaitWakeTimeout( sysWake_t *w, int usec );
+void Sys_DestroyWake( sysWake_t *w );
+
 typedef struct sysMutex_s sysMutex_t;
 typedef struct sysThread_s sysThread_t;
 typedef int (*sysThreadFunc_t)( void *data );
@@ -1416,7 +1453,7 @@ void		Sys_SetThreadPriority( sysThread_t *thread, int priority );
 void	Sys_WaitThread( sysThread_t *t );
 
 // engine-wide recursive lock protecting shared engine/VM/FS/cvar state
-// between the main (render) thread and the physics thread.
+// between the main game thread and the physics thread.
 // Implemented in common.c on top of Sys_CreateMutex.
 void	Com_LockEngine( void );
 void	Com_UnlockEngine( void );

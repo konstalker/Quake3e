@@ -1769,8 +1769,13 @@ const char *QDECL va( const char *format, ... )
 {
 	char	*buf;
 	va_list		argptr;
-	static int	index = 0;
-	static char	string[2][32000];	// in case va is called by nested functions
+#if defined(_MSC_VER)
+	static __declspec(thread) int index;
+	static __declspec(thread) char string[2][32000];
+#else
+	static __thread int index;
+	static __thread char string[2][32000];
+#endif
 
 	buf = string[ index ];
 	index ^= 1;

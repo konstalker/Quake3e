@@ -228,6 +228,21 @@ model_t *R_AllocModel( void ) {
 	return mod;
 }
 
+qboolean R_FindRegisteredModel( const char *name, qhandle_t *result ) {
+	qhandle_t hModel;
+
+	for ( hModel = 1; hModel < tr.numModels; hModel++ ) {
+		const model_t *mod = tr.models[hModel];
+		if ( !strcmp( mod->name, name ) ) {
+			*result = mod->type == MOD_BAD ? 0 : hModel;
+			return qtrue;
+		}
+	}
+
+	return qfalse;
+}
+
+
 /*
 ====================
 RE_RegisterModel
@@ -242,7 +257,7 @@ asked for again.
 */
 qhandle_t RE_RegisterModel( const char *name ) {
 	model_t		*mod;
-	qhandle_t	hModel;
+	qhandle_t	hModel = 0;
 	qboolean	orgNameFailed = qfalse;
 	int			orgLoader = -1;
 	int			i;
@@ -260,17 +275,8 @@ qhandle_t RE_RegisterModel( const char *name ) {
 		return 0;
 	}
 
-	//
-	// search the currently loaded models
-	//
-	for ( hModel = 1 ; hModel < tr.numModels; hModel++ ) {
-		mod = tr.models[hModel];
-		if ( !strcmp( mod->name, name ) ) {
-			if( mod->type == MOD_BAD ) {
-				return 0;
-			}
-			return hModel;
-		}
+	if ( R_FindRegisteredModel( name, &hModel ) ) {
+		return hModel;
 	}
 
 	// allocate a new model_t

@@ -996,6 +996,7 @@ typedef struct {
 	unsigned	glStateBits;
 	unsigned	glClientStateBits[ MAX_TEXTURE_UNITS ];
 	int			currentArray;
+	int			anaglyphGeneration;
 } glstate_t;
 
 typedef struct glstatic_s {
@@ -1275,6 +1276,8 @@ extern	cvar_t	*r_nocurves;
 extern	cvar_t	*r_showcluster;
 
 extern cvar_t	*r_gamma;
+extern float r_gammaValue; // owned by the renderer; independent of live cvar writes
+void R_UpdateColorMappings( float gamma );
 
 extern	cvar_t	*r_nobind;						// turns off binding to appropriate textures
 extern	cvar_t	*r_singleShader;				// make most world faces use default shader
@@ -1434,6 +1437,8 @@ void		RE_LoadWorldMap( const char *mapname );
 void		RE_SetWorldVisData( const byte *vis );
 qhandle_t	RE_RegisterModel( const char *name );
 qhandle_t	RE_RegisterSkin( const char *name );
+qboolean	R_FindRegisteredModel( const char *name, qhandle_t *result );
+qboolean	R_FindRegisteredSkin( const char *name, qhandle_t *result );
 
 qboolean	RE_GetEntityToken( char *buffer, int size );
 
@@ -1442,6 +1447,7 @@ model_t		*R_AllocModel( void );
 void		R_Init( void );
 
 void		R_SetColorMappings( void );
+qboolean	RE_CanSetColorMappingsAsync( void );
 void		R_GammaCorrect( byte *buffer, int bufSize );
 void		R_ColorShiftLightingBytes( const byte in[4], byte out[4], qboolean hasAlpha );
 
@@ -1472,6 +1478,9 @@ shader_t	*R_FindShaderByName( const char *name );
 void		R_InitShaders( void );
 void		R_ShaderList_f( void );
 void		RE_RemapShader(const char *oldShader, const char *newShader, const char *timeOffset);
+qboolean	RE_RemapRegisteredShader( const char *oldShader, const char *newShader, const char *timeOffset );
+qboolean	RE_CanRemapRegisteredShader( const char *oldShader, const char *newShader );
+qboolean	R_FindRegisteredShader( const char *name, qhandle_t *result );
 
 
 //

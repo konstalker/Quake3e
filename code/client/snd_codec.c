@@ -27,6 +27,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 static snd_codec_t *codecs;
 
 static void S_CodecRegister( snd_codec_t *codec );
+static snd_stream_t *S_CodecOpen( const char *filename, snd_codec_t *codec, int *maxBytes );
 
 /*
 =================
@@ -36,7 +37,7 @@ Opens/loads a sound, tries codec based on the sound's file extension
 then tries all supported codecs.
 =================
 */
-static void *S_CodecGetSound( const char *filename, snd_info_t *info )
+static void *S_CodecGetSound( const char *filename, snd_info_t *info, int *maxBytes )
 {
 	snd_codec_t *codec;
 	snd_codec_t *orgCodec = NULL;
@@ -61,7 +62,9 @@ static void *S_CodecGetSound( const char *filename, snd_info_t *info )
 				if ( info )
 					rtn = codec->load( localName, info );
 				else
-					rtn = codec->open( localName );
+					rtn = S_CodecOpen( localName, codec, maxBytes );
+				if ( maxBytes && *maxBytes < 0 )
+					return NULL;
 				break;
 			}
 		}
@@ -98,7 +101,9 @@ static void *S_CodecGetSound( const char *filename, snd_info_t *info )
 		if ( info )
 			rtn = codec->load( altName, info );
 		else
-			rtn = codec->open( altName );
+			rtn = S_CodecOpen( altName, codec, maxBytes );
+		if ( maxBytes && *maxBytes < 0 )
+			return NULL;
 
 		if ( rtn )
 		{
@@ -166,7 +171,7 @@ S_CodecLoad
 */
 void *S_CodecLoad( const char *filename, snd_info_t *info )
 {
-	return S_CodecGetSound( filename, info );
+	return S_CodecGetSound( filename, info, NULL );
 }
 
 
@@ -177,7 +182,14 @@ S_CodecOpenStream
 */
 snd_stream_t *S_CodecOpenStream( const char *filename )
 {
-	return S_CodecGetSound( filename, NULL );
+	return S_CodecGetSound( filename, NULL, NULL );
+}
+
+snd_stream_t *S_CodecOpenBufferedStream( const char *filename, int maxBytes, qboolean *needsFile )
+{
+	snd_stream_t *stream = maxBytes > 0 ? S_CodecGetSound( filename, NULL, &maxBytes ) : NULL;
+	*needsFile = maxBytes <= 0;
+	return stream;
 }
 
 
@@ -188,7 +200,18 @@ S_CodecCloseStream
 */
 void S_CodecCloseStream( snd_stream_t *stream )
 {
-	stream->codec->close( stream );
+	if ( !stream )
+		return;
+	if ( stream->codec->close )
+		stream->codec->close( stream );
+
+	if ( stream->data ) {
+		free( (void *)stream->data );
+		free( stream );
+	} else {
+		FS_FCloseFile( stream->file );
+		Z_Free( stream );
+	}
 }
 
 
@@ -199,55 +222,140 @@ S_CodecReadStream
 */
 int S_CodecReadStream( snd_stream_t *stream, int bytes, void *buffer )
 {
-	return stream->codec->read( stream, bytes, buffer );
+	const int stride = stream->info.width * stream->info.channels;
+	int read;
+
+	if ( stream->pcmPos < 0 )
+		return -1;
+	if ( bytes <= 0 )
+		return 0;
+	bytes = MIN( bytes - bytes % stride, (stream->info.samples - stream->pcmPos) * stride );
+	if ( !bytes )
+		return 0;
+	read = stream->codec->read( stream, bytes, buffer );
+	if ( read < 0 || read > bytes || read % stride ) {
+		stream->pcmPos = -1;
+		return -1;
+	}
+	stream->pcmPos += read / stride;
+	return read;
 }
 
 
-//=======================================================================
-// Util functions (used by codecs)
+qboolean S_CodecSeekStream( snd_stream_t *stream, int frame )
+{
+	if ( frame < 0 || frame > stream->info.samples )
+		return qfalse;
+	if ( frame != stream->pcmPos && !stream->codec->seek( stream, frame ) ) {
+		stream->pcmPos = -1;
+		return qfalse;
+	}
+	stream->pcmPos = frame;
+	return qtrue;
+}
 
-/*
-=================
-S_CodecUtilOpen
-=================
-*/
-snd_stream_t *S_CodecUtilOpen( const char *filename, snd_codec_t *codec )
+
+// A unique handle still uses shared FS state. Snapshot the file and close the
+// handle here, before any stream state is handed to the worker.
+static snd_stream_t *S_CodecOpen( const char *filename, snd_codec_t *codec, int *maxBytes )
 {
 	snd_stream_t *stream;
 	fileHandle_t hnd;
 	int length;
 
-	// Try to open the file
 	length = FS_FOpenFileRead( filename, &hnd, qtrue );
-	if ( hnd == FS_INVALID_HANDLE )
-	{
+	if ( hnd == FS_INVALID_HANDLE ) {
 		Com_DPrintf( "Can't read sound file %s\n", filename );
 		return NULL;
 	}
 
-	// Allocate a stream
-	stream = Z_Malloc( sizeof( snd_stream_t ) );
-	if ( !stream )
-	{
+	if ( length <= 0 ) {
 		FS_FCloseFile( hnd );
 		return NULL;
 	}
 
-	// Copy over, return
+	if ( maxBytes ) {
+		byte *data = NULL;
+		if ( length <= *maxBytes )
+			data = malloc( length );
+		if ( data && FS_Read( data, length, hnd ) == length )
+			stream = calloc( 1, sizeof( *stream ) );
+		else
+			stream = NULL;
+		FS_FCloseFile( hnd );
+
+		if ( !stream ) {
+			free( data );
+			// Use the original streaming search order if this candidate could
+			// not be staged. In particular, don't skip an oversized preferred file.
+			*maxBytes = -1;
+			return NULL;
+		}
+		stream->data = data;
+	} else {
+		stream = Z_Malloc( sizeof( *stream ) );
+		if ( !stream ) {
+			FS_FCloseFile( hnd );
+			return NULL;
+		}
+		stream->file = hnd;
+	}
+
 	stream->codec = codec;
-	stream->file = hnd;
 	stream->length = length;
+	if ( !codec->open( stream ) ) {
+		S_CodecCloseStream( stream );
+		return NULL;
+	}
 	return stream;
 }
 
-/*
-=================
-S_CodecUtilClose
-=================
-*/
-void S_CodecUtilClose( snd_stream_t **stream )
+snd_stream_t *S_CodecOpenFileStream( const char *filename, snd_codec_t *codec )
 {
-	FS_FCloseFile( ( *stream )->file );
-	Z_Free( *stream );
-	*stream = NULL;
+	return S_CodecOpen( filename, codec, NULL );
+}
+
+int S_CodecUtilRead( snd_stream_t *stream, void *buffer, int bytes )
+{
+	if ( stream->pos < 0 || stream->pos > stream->length )
+		return -1;
+	bytes = MIN( bytes, stream->length - stream->pos );
+	if ( bytes <= 0 )
+		return 0;
+
+	if ( stream->data ) {
+		memcpy( buffer, stream->data + stream->pos, bytes );
+	} else {
+		bytes = FS_Read( buffer, bytes, stream->file );
+	}
+	if ( bytes > 0 )
+		stream->pos += bytes;
+	return bytes;
+}
+
+qboolean S_CodecUtilSeek( snd_stream_t *stream, int64_t offset, fsOrigin_t origin )
+{
+	int base, pos, result;
+
+	switch ( origin ) {
+		case FS_SEEK_SET: base = 0; break;
+		case FS_SEEK_CUR: base = stream->pos; break;
+		case FS_SEEK_END: base = stream->length; break;
+		default: return qfalse;
+	}
+	if ( offset < -(int64_t)base || offset > (int64_t)stream->length - base )
+		return qfalse;
+	pos = (int)( base + offset );
+
+	if ( !stream->data && pos != stream->pos ) {
+		// Forward seeks within a pk3 entry can keep the current inflater.
+		if ( pos > stream->pos )
+			result = FS_Seek( stream->file, pos - stream->pos, FS_SEEK_CUR );
+		else
+			result = FS_Seek( stream->file, pos, FS_SEEK_SET );
+		stream->pos = FS_FTell( stream->file );
+		return result >= 0 && stream->pos == pos;
+	}
+	stream->pos = pos;
+	return qtrue;
 }

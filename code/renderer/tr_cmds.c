@@ -329,7 +329,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 
 		if ( r_anaglyphMode->integer )
 		{
-			if ( r_anaglyphMode->modified )
+			if ( glState.anaglyphGeneration != r_anaglyphMode->modificationCount )
 			{
 				clrcmd = R_GetCommandBuffer( sizeof( *clrcmd ) );
 				if ( clrcmd ) {
@@ -376,7 +376,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 				ri.Error( ERR_FATAL, "RE_BeginFrame: Stereo is disabled, but stereoFrame was %i", stereoFrame );
 
 			// reset color mask
-			if ( r_anaglyphMode->modified )	{
+			if ( glState.anaglyphGeneration != r_anaglyphMode->modificationCount ) {
 				if ( ( colcmd = R_GetCommandBuffer( sizeof( *colcmd ) ) ) == NULL )
 					return;
 

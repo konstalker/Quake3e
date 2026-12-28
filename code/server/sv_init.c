@@ -419,6 +419,9 @@ void SV_SpawnServer( const char *mapname, qboolean killBots ) {
 #endif
 	void		*buf;
 
+#ifndef DEDICATED
+	SV_InvalidateLocalSnapshot();
+#endif
 	// shut down the existing game if it is running
 	SV_ShutdownGameProgs();
 
@@ -905,6 +908,9 @@ void SV_Shutdown( const char *finalmsg ) {
 		return;
 	}
 
+#ifndef DEDICATED
+	SV_InvalidateLocalSnapshot();
+#endif
 	Com_Printf( "----- Server Shutdown (%s) -----\n", finalmsg );
 
 #ifdef USE_IPV6

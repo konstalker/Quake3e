@@ -33,14 +33,78 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "snd_codec.h"
 #include "client.h"
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
 static void S_Update_( int msec );
-static void S_UpdateBackgroundTrack( void );
+static void S_UpdateBackgroundTrack( qboolean synchronous );
 static void S_Base_StopAllSounds( void );
 static void S_Base_StopBackgroundTrack( void );
+static void S_AbortBackgroundTrack( void );
 static void S_memoryLoad( sfx_t *sfx );
 
-static snd_stream_t *s_backgroundStream = NULL;
-static char s_backgroundLoop[MAX_QPATH];
+#define MUSIC_SNAPSHOT_BYTES (16 * 1024 * 1024) // per distinct file
+#define MUSIC_BLOCK_BYTES 8192
+#define MUSIC_BLOCKS 8 // power of two, single producer / single consumer
+#define MUSIC_MIX_BYTES 30000 // same maximum PCM request as the synchronous mixer
+
+typedef enum { MUSIC_INTRO, MUSIC_LOOP, MUSIC_END } musicPart_t;
+enum { MUSIC_RUN, MUSIC_PAUSE, MUSIC_PAUSED, MUSIC_STOP };
+
+typedef struct {
+	musicPart_t part;
+	int frame;
+} musicCursor_t;
+
+typedef struct {
+	char name[MAX_QPATH];
+	snd_stream_t *buffered;
+	qboolean needsFile;
+} musicTrack_t;
+
+typedef struct {
+	musicCursor_t start;
+	int frames;
+	short pcm[MUSIC_BLOCK_BYTES / sizeof( short )];
+} musicBlock_t;
+
+typedef struct {
+	musicTrack_t tracks[MUSIC_END];
+	sysThread_t *thread;
+	sysWake_t *wake, *paused;
+	qboolean active, synchronous;
+	musicCursor_t play;		// next frame not yet submitted to s_rawsamples (engine only)
+	musicCursor_t decode;	// worker only, except while acknowledged MUSIC_PAUSED
+	int readOffset;			// engine offset within the oldest block
+	unsigned read, written;	// monotonic SPSC indices; publish/reclaim with release stores
+	unsigned mode, error;
+	musicBlock_t blocks[MUSIC_BLOCKS];
+} musicState_t;
+
+static musicState_t s_music;
+
+static ID_INLINE unsigned S_MusicLoad( unsigned *p ) {
+#ifdef _MSC_VER
+	return (unsigned)_InterlockedCompareExchange( (volatile long *)p, 0, 0 );
+#else
+	return __atomic_load_n( p, __ATOMIC_ACQUIRE );
+#endif
+}
+
+static ID_INLINE void S_MusicStore( unsigned *p, unsigned value ) {
+#ifdef _MSC_VER
+	_InterlockedExchange( (volatile long *)p, (long)value );
+#else
+	__atomic_store_n( p, value, __ATOMIC_RELEASE );
+#endif
+}
+
+static qboolean S_JournalActive( void ) {
+	// Com_InitJournaling publishes both handles or neither. The cvar alone
+	// doesn't imply that Com_Milliseconds records/consumes journal events.
+	return com_journalDataFile != FS_INVALID_HANDLE;
+}
 
 static byte		buffer2[ 0x10000 ]; // for muted painting
 
@@ -118,8 +182,9 @@ static void S_Base_SoundInfo( void ) {
 		if ( dma.driver ) {
 			Com_Printf( "Using %s subsystem\n", dma.driver );
 		}
-		if ( s_backgroundStream ) {
-			Com_Printf("Background file: %s\n", s_backgroundLoop );
+		if ( s_music.active ) {
+			Com_Printf( "Background file: %s%s\n", s_music.tracks[MUSIC_LOOP].name,
+				S_MusicLoad( &s_music.error ) ? " (decode error)" : "" );
 		} else {
 			Com_Printf("No background file.\n" );
 		}
@@ -1184,7 +1249,8 @@ static void S_GetSoundtime( void )
 		{	// time to chop things off to avoid 32 bit limits
 			buffers = 0;
 			s_paintedtime = dma.fullsamples;
-			S_Base_StopAllSounds ();
+			S_AbortBackgroundTrack();
+			S_Base_ClearSoundBuffer();
 		}
 	}
 	oldsamplepos = samplepos;
@@ -1204,13 +1270,15 @@ static void S_Update_( int msec ) {
 	int				mixAhead[2];
 	int				thisTime, sane;
 	static int		ot = -1;
-	static int		lastTime = 0;
+	static int		lastTime[2];
+	qboolean		journal;
 
 	if ( !s_soundStarted || s_soundMuted ) {
 		return;
 	}
 
-	thisTime = Com_Milliseconds();
+	journal = S_JournalActive();
+	thisTime = journal ? Com_Milliseconds() : Sys_Milliseconds();
 
 	// Updates s_soundtime
 	S_GetSoundtime();
@@ -1225,7 +1293,7 @@ static void S_Update_( int msec ) {
 	// and start any new sounds
 	S_ScanChannelStarts();
 
-	sane = thisTime - lastTime;
+	sane = (int)((unsigned)thisTime - (unsigned)lastTime[journal]);
 	if ( sane < msec ) {
 		sane = msec;
 	}
@@ -1249,8 +1317,8 @@ static void S_Update_( int msec ) {
 		endtime = s_paintedtime + dma.fullsamples;
 	}
 
-	// add raw data from streamed samples
-	S_UpdateBackgroundTrack();
+	// Capture and journals cannot depend on worker scheduling.
+	S_UpdateBackgroundTrack( journal || CL_VideoRecording() );
 
 	SNDDMA_BeginPainting();
 
@@ -1258,7 +1326,7 @@ static void S_Update_( int msec ) {
 
 	SNDDMA_Submit();
 
-	lastTime = thisTime;
+	lastTime[journal] = thisTime;
 }
 
 
@@ -1270,146 +1338,292 @@ background music functions
 ===============================================================================
 */
 
-/*
-======================
-S_StopBackgroundTrack
-======================
-*/
-static void S_Base_StopBackgroundTrack( void ) {
-	if(!s_backgroundStream)
+// Also used at the rare DMA timebase wrap in S_Update_: cancel without joining.
+static void S_AbortBackgroundTrack( void ) {
+	if ( !s_music.active )
 		return;
-	S_CodecCloseStream(s_backgroundStream);
-	s_backgroundStream = NULL;
+	s_music.active = qfalse;
+	if ( s_music.thread ) {
+		S_MusicStore( &s_music.mode, MUSIC_STOP );
+		Sys_SignalWake( s_music.wake );
+	}
 	s_rawend = 0;
 }
 
+static void S_Base_StopBackgroundTrack( void ) {
+	S_AbortBackgroundTrack();
+	if ( s_music.thread )
+		Sys_WaitThread( s_music.thread );
+	Sys_DestroyWake( s_music.wake );
+	Sys_DestroyWake( s_music.paused );
+	S_CodecCloseStream( s_music.tracks[MUSIC_INTRO].buffered );
+	S_CodecCloseStream( s_music.tracks[MUSIC_LOOP].buffered );
+	// Slots need not be cleared: their indices are reset after the join.
+	memset( &s_music, 0, offsetof( musicState_t, blocks ) );
+}
 
-/*
-======================
-S_OpenBackgroundStream
-======================
-*/
-static void S_OpenBackgroundStream( const char *filename ) {
-	// close the background track, but DON'T reset s_rawend
-	// if restarting the same background track
-	if( s_backgroundStream )
-	{
-		S_CodecCloseStream( s_backgroundStream );
-		s_backgroundStream = NULL;
-	}
+static qboolean S_ReadMusicFrames( snd_stream_t *stream, int frame, int frames, void *pcm ) {
+	int bytes = frames * stream->info.width * stream->info.channels;
+	return S_CodecSeekStream( stream, frame ) && S_CodecReadStream( stream, bytes, pcm ) == bytes;
+}
 
-	// Open stream
-	s_backgroundStream = S_CodecOpenStream( filename );
-	if( !s_backgroundStream ) {
-		Com_Printf( S_COLOR_YELLOW "WARNING: couldn't open music file %s\n", filename );
-		return;
-	}
+static int S_MusicWorker( void *unused ) {
+	(void)unused;
+	for ( ;; ) {
+		musicCursor_t *next = &s_music.decode;
+		unsigned mode = S_MusicLoad( &s_music.mode );
+		unsigned written;
+		musicBlock_t *block;
+		snd_stream_t *stream;
+		int stride, capacity, frames;
 
-	if( s_backgroundStream->info.channels != 2 || s_backgroundStream->info.rate != 22050 ) {
-		Com_Printf(S_COLOR_YELLOW "WARNING: music file %s is not 22k stereo\n", filename );
+		if ( mode == MUSIC_STOP )
+			return 0;
+		if ( mode == MUSIC_PAUSE ) {
+			// The engine requests and waits for this acknowledgement only in capture.
+			S_MusicStore( &s_music.mode, MUSIC_PAUSED );
+			Sys_SignalWake( s_music.paused );
+			continue;
+		}
+		if ( mode == MUSIC_PAUSED ) {
+			Sys_WaitWake( s_music.wake );
+			continue;
+		}
+		written = S_MusicLoad( &s_music.written );
+		if ( next->part == MUSIC_END || written - S_MusicLoad( &s_music.read ) == MUSIC_BLOCKS ) {
+			// Wait for space or a mode change, not a periodic audio poll.
+			Sys_WaitWake( s_music.wake );
+			continue;
+		}
+		stream = s_music.tracks[next->part].buffered;
+		if ( !stream ) {
+			next->part = MUSIC_END;
+			continue;
+		}
+		if ( next->frame == stream->info.samples ) {
+			next->part = MUSIC_LOOP;
+			next->frame = 0;
+			continue;
+		}
+
+		block = &s_music.blocks[written & (MUSIC_BLOCKS - 1)];
+		stride = stream->info.width * stream->info.channels;
+		capacity = sizeof( block->pcm ) / stride;
+		frames = MIN( capacity, stream->info.samples - next->frame );
+		if ( !S_ReadMusicFrames( stream, next->frame, frames, block->pcm ) ) {
+			S_MusicStore( &s_music.error, 1 );
+			next->part = MUSIC_END;
+			continue;
+		}
+		block->start = *next;
+		block->frames = frames;
+		next->frame += frames;
+
+		// A very short loop must still fill a block, not exhaust the queue in
+		// a couple of samples. Repeat complete copies without decoding again.
+		if ( block->start.part == MUSIC_LOOP && frames == stream->info.samples ) {
+			int limit = capacity - capacity % frames;
+			byte *pcm = (byte *)block->pcm;
+			while ( block->frames < limit ) {
+				int n = MIN( block->frames, limit - block->frames );
+				memcpy( pcm + block->frames * stride, pcm, n * stride );
+				block->frames += n;
+			}
+		}
+		S_MusicStore( &s_music.written, written + 1 );
 	}
 }
 
-
-/*
-======================
-S_StartBackgroundTrack
-======================
-*/
-static void S_Base_StartBackgroundTrack( const char *intro, const char *loop ){
-	if ( !intro ) {
-		intro = "";
+static void S_StageMusicTrack( musicTrack_t *track ) {
+	track->buffered = S_CodecOpenBufferedStream( track->name, MUSIC_SNAPSHOT_BYTES, &track->needsFile );
+	if ( track->needsFile ) {
+		Com_Printf( S_COLOR_YELLOW "WARNING: couldn't stage music file %s; available only for AVI/journaling\n", track->name );
+	} else if ( !track->buffered ) {
+		Com_Printf( S_COLOR_YELLOW "WARNING: couldn't open music file %s\n", track->name );
+	} else if ( track->buffered->info.channels != 2 || track->buffered->info.rate != 22050 ) {
+		Com_Printf( S_COLOR_YELLOW "WARNING: music file %s is not 22k stereo\n", track->name );
 	}
-	if ( !loop || !loop[0] ) {
+}
+
+static void S_Base_StartBackgroundTrack( const char *intro, const char *loop ) {
+	qboolean journal;
+	musicTrack_t *first;
+
+	S_Base_StopBackgroundTrack();
+	if ( !intro || !*intro || !s_soundStarted )
+		return;
+	if ( !loop || !*loop )
 		loop = intro;
-	}
 	Com_DPrintf( "S_StartBackgroundTrack( %s, %s )\n", intro, loop );
+	Q_strncpyz( s_music.tracks[MUSIC_INTRO].name, intro, MAX_QPATH );
+	Q_strncpyz( s_music.tracks[MUSIC_LOOP].name, loop, MAX_QPATH );
+	if ( !strcmp( s_music.tracks[MUSIC_INTRO].name, s_music.tracks[MUSIC_LOOP].name ) )
+		s_music.play.part = MUSIC_LOOP;
 
-	if(!*intro)
-	{
-		S_Base_StopBackgroundTrack();
+	// This is an explicit track change, not the live update. Resolve qpaths
+	// under the engine lock and close every FS handle before starting decode.
+	first = &s_music.tracks[s_music.play.part];
+	Com_LockEngine();
+	S_StageMusicTrack( first );
+	if ( (first->buffered || first->needsFile) && s_music.play.part == MUSIC_INTRO )
+		S_StageMusicTrack( &s_music.tracks[MUSIC_LOOP] );
+	Com_UnlockEngine();
+	if ( !first->buffered && !first->needsFile )
 		return;
+
+	journal = S_JournalActive();
+	s_music.active = qtrue;
+	s_music.synchronous = journal || CL_VideoRecording();
+	s_music.decode = s_music.play;
+	s_music.mode = s_music.synchronous ? MUSIC_PAUSED : MUSIC_RUN;
+	if ( !journal && first->buffered ) {
+		s_music.wake = Sys_CreateWake();
+		s_music.paused = Sys_CreateWake();
+		if ( s_music.wake && s_music.paused )
+			s_music.thread = Sys_CreateThread( "music", S_MusicWorker, NULL );
+		if ( !s_music.thread )
+			Com_Printf( S_COLOR_YELLOW "WARNING: couldn't start music worker; music available only for AVI/journaling\n" );
 	}
-
-	Q_strncpyz( s_backgroundLoop, loop, sizeof( s_backgroundLoop ) );
-
-	S_OpenBackgroundStream( intro );
 }
 
-
-/*
-======================
-S_UpdateBackgroundTrack
-======================
-*/
-static void S_UpdateBackgroundTrack( void ) {
-	int		bufferSamples;
-	int		fileSamples;
-	byte	raw[30000];		// just enough to fit in a mac stack frame
-	int		fileBytes;
-	int		r;
-
-	if ( !s_backgroundStream ) {
+static void S_SetMusicSynchronous( qboolean synchronous ) {
+	if ( s_music.synchronous == synchronous )
 		return;
+	if ( s_music.thread ) {
+		if ( synchronous ) {
+			S_MusicStore( &s_music.mode, MUSIC_PAUSE );
+			Sys_SignalWake( s_music.wake );
+			Sys_WaitWake( s_music.paused );
+			S_MusicStore( &s_music.read, 0 );
+			S_MusicStore( &s_music.written, 0 );
+			s_music.readOffset = 0;
+		} else {
+			// Resume at the engine's playhead, not the speculative decoder position.
+			s_music.decode = s_music.play;
+			S_MusicStore( &s_music.mode, MUSIC_RUN );
+			Sys_SignalWake( s_music.wake );
+		}
 	}
+	s_music.synchronous = synchronous;
+}
 
-	// don't bother playing anything if musicvolume is 0
-	if ( s_musicVolume->value == 0.0f ) {
-		return;
-	}
+static int S_MusicMixFrames( const snd_info_t *info ) {
+	int room = MAX_RAW_SAMPLES - (s_rawend - s_soundtime);
+	int frames = MIN( (int64_t)room * info->rate / dma.speed, MUSIC_MIX_BYTES / (info->width * info->channels) );
+	float limit = room * ((float)info->rate / dma.speed);
+	// Account for the mixer's float scale rounding at the raw ring boundary.
+	return frames > limit ? (int)limit : frames;
+}
 
-	// see how many samples should be copied into the raw buffer
-	if ( s_rawend - s_soundtime < 0 ) {
-		s_rawend = s_soundtime;
-	}
+static void S_MixMusicFrames( const snd_info_t *info, int frames, const void *pcm ) {
+	S_Base_RawSamples( frames, info->rate, info->width, info->channels, pcm, s_musicVolume->value );
+}
 
-	while ( s_rawend - s_soundtime < MAX_RAW_SAMPLES ) {
-		bufferSamples = MAX_RAW_SAMPLES - (s_rawend - s_soundtime);
+static void S_UpdateMusicFromQueue( void ) {
+	// Limit each update to the blocks that were ready on entry, even if the
+	// producer publishes more before mixing finishes.
+	unsigned written = S_MusicLoad( &s_music.written );
+	unsigned read = S_MusicLoad( &s_music.read );
+	short pcm[MUSIC_MIX_BYTES / sizeof( short )];
 
-		// decide how much data needs to be read from the file
-		fileSamples = bufferSamples * s_backgroundStream->info.rate / dma.speed;
+	while ( read != written && s_rawend - s_soundtime < MAX_RAW_SAMPLES ) {
+		const musicBlock_t *block = &s_music.blocks[read & (MUSIC_BLOCKS - 1)];
+		musicPart_t part = block->start.part;
+		const snd_info_t *info = &s_music.tracks[part].buffered->info;
+		int stride = info->width * info->channels;
+		int want = S_MusicMixFrames( info ), got = 0;
+		unsigned first = read;
 
-		if ( fileSamples == 0 ) {
+		if ( !want )
 			return;
-		}
-
-		// our max buffer size
-		fileBytes = fileSamples * (s_backgroundStream->info.width * s_backgroundStream->info.channels);
-		if ( fileBytes > sizeof(raw) ) {
-			fileBytes = sizeof(raw);
-			fileSamples = fileBytes / (s_backgroundStream->info.width * s_backgroundStream->info.channels);
-		}
-
-		// Read
-		r = S_CodecReadStream( s_backgroundStream, fileBytes, raw );
-		if( r < fileBytes )
-		{
-			fileSamples = r / (s_backgroundStream->info.width * s_backgroundStream->info.channels);
-		}
-
-		if ( r > 0 )
-		{
-			// add to raw buffer
-			S_Base_RawSamples( fileSamples, s_backgroundStream->info.rate,
-				s_backgroundStream->info.width, s_backgroundStream->info.channels, raw, s_musicVolume->value );
-		}
-		else
-		{
-			// loop
-			if ( s_backgroundLoop[0] != '\0' )
-			{
-				S_OpenBackgroundStream( s_backgroundLoop );
-				if ( !s_backgroundStream )
-					return;
-			}
-			else
-			{
-				S_Base_StopBackgroundTrack();
-				return;
+		while ( read != written && got < want && block->start.part == part ) {
+			int n = MIN( want - got, block->frames - s_music.readOffset );
+			memcpy( (byte *)pcm + got * stride, (const byte *)block->pcm + s_music.readOffset * stride, n * stride );
+			got += n;
+			s_music.readOffset += n;
+			s_music.play.part = part;
+			s_music.play.frame = block->start.frame + s_music.readOffset;
+			if ( s_music.play.frame > info->samples ) // replicated loop
+				s_music.play.frame = (s_music.play.frame - 1) % info->samples + 1;
+			if ( s_music.readOffset == block->frames ) {
+				s_music.readOffset = 0;
+				block = &s_music.blocks[++read & (MUSIC_BLOCKS - 1)];
 			}
 		}
-
+		if ( read != first ) {
+			S_MusicStore( &s_music.read, read );
+			Sys_SignalWake( s_music.wake );
+		}
+		S_MixMusicFrames( info, got, pcm );
 	}
+}
+
+static void S_UpdateMusicSynchronous( void ) {
+	short pcm[MUSIC_MIX_BYTES / sizeof( short )];
+	musicCursor_t *play = &s_music.play;
+	snd_stream_t *file = NULL;
+	qboolean locked = qfalse;
+
+	while ( play->part != MUSIC_END && s_rawend - s_soundtime < MAX_RAW_SAMPLES ) {
+		const musicTrack_t *track = &s_music.tracks[play->part];
+		snd_stream_t *stream = track->buffered;
+		int frames;
+
+		if ( !stream && track->needsFile ) {
+			// Only the deterministic path may use a non-staged file. Do not retain
+			// the FS handle between calls: FS_Restart can replace its pack state.
+			if ( !locked ) {
+				Com_LockEngine();
+				locked = qtrue;
+			}
+			if ( !file )
+				file = S_CodecOpenStream( track->name );
+			stream = file;
+		}
+		if ( !stream ) {
+			play->part = MUSIC_END;
+			break;
+		}
+		if ( play->frame == stream->info.samples ) {
+			if ( play->part == MUSIC_INTRO ) {
+				S_CodecCloseStream( file );
+				file = NULL;
+				play->part = MUSIC_LOOP;
+			}
+			play->frame = 0;
+			continue;
+		}
+		frames = S_MusicMixFrames( &stream->info );
+		if ( !frames )
+			break;
+		frames = MIN( frames, stream->info.samples - play->frame );
+		if ( frames <= 0 || !S_ReadMusicFrames( stream, play->frame, frames, pcm ) ) {
+			S_MusicStore( &s_music.error, 1 );
+			play->part = MUSIC_END;
+			break;
+		}
+		play->frame += frames;
+		S_MixMusicFrames( &stream->info, frames, pcm );
+	}
+	S_CodecCloseStream( file );
+	if ( locked )
+		Com_UnlockEngine();
+}
+
+static void S_UpdateBackgroundTrack( qboolean synchronous ) {
+	if ( !s_music.active )
+		return;
+
+	S_SetMusicSynchronous( synchronous );
+	if ( s_musicVolume->value == 0.0f || (!synchronous && !s_music.thread) )
+		return;
+	if ( s_rawend - s_soundtime < 0 )
+		s_rawend = s_soundtime;
+
+	if ( synchronous )
+		S_UpdateMusicSynchronous();
+	else
+		S_UpdateMusicFromQueue();
 }
 
 
@@ -1457,7 +1671,7 @@ void S_FreeOldestSound( void ) {
 // =======================================================================
 
 static void S_Base_Shutdown( void ) {
-
+	S_Base_StopBackgroundTrack();
 	if ( !s_soundStarted ) {
 		return;
 	}

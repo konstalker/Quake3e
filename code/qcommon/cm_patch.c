@@ -25,15 +25,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 /*
 
-This file does not reference any globals, and has these entry points:
-
-void CM_ClearLevelPatches( void );
-struct patchCollide_s	*CM_GeneratePatchCollide( int width, int height, const vec3_t *points );
-void CM_TraceThroughPatchCollide( traceWork_t *tw, const struct patchCollide_s *pc );
-qboolean CM_PositionTestInPatchCollide( traceWork_t *tw, const struct patchCollide_s *pc );
-void CM_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, flaot *points) );
-
-
 WARNING: this may misbehave with meshes that have rows or columns that only
 degenerate a few triangles.  Completely degenerate rows and columns are handled
 properly.
@@ -81,11 +72,14 @@ typedef struct {
 */
 
 static int c_totalPatchBlocks;
+static qboolean debugBlock;
+static vec3_t debugBlockPoints[4];
 
-static const patchCollide_t	*debugPatchCollide;
-static const facet_t		*debugFacet;
-static qboolean		debugBlock;
-static vec3_t		debugBlockPoints[4];
+static CM_THREAD_LOCAL struct {
+	uint64_t generation;
+	const patchCollide_t *patch;
+	const facet_t *facet;
+} cm_debugHit;
 
 /*
 =================
@@ -93,8 +87,18 @@ CM_ClearLevelPatches
 =================
 */
 void CM_ClearLevelPatches( void ) {
-	debugPatchCollide = NULL;
-	debugFacet = NULL;
+	// Other threads discard their old hits on a generation mismatch.
+	Com_Memset( &cm_debugHit, 0, sizeof( cm_debugHit ) );
+	c_totalPatchBlocks = 0;
+	debugBlock = qfalse;
+}
+
+static ID_INLINE void CM_RecordDebugFacet( const traceWork_t *tw, const patchCollide_t *pc, const facet_t *facet ) {
+	if ( tw->options & CM_TRACE_DEBUG_FACETS ) {
+		cm_debugHit.generation = cm_mapGeneration;
+		cm_debugHit.patch = pc;
+		cm_debugHit.facet = facet;
+	}
 }
 
 
@@ -1407,15 +1411,6 @@ static void CM_TracePointThroughPatchCollide( traceWork_t *tw, const struct patc
 	int			i, j, k;
 	float		offset;
 	float		d1, d2;
-#ifndef BSPC
-	static cvar_t *cv;
-#endif //BSPC
-
-#ifndef BSPC
-	if ( !cm_playerCurveClip->integer || !tw->isPoint ) {
-		return;
-	}
-#endif
 
 	// determine the trace's relationship to all planes
 	pp = pc->planes;
@@ -1466,15 +1461,7 @@ static void CM_TracePointThroughPatchCollide( traceWork_t *tw, const struct patc
 		}
 		if ( j == facet->numBorders ) {
 			// we hit this facet
-#ifndef BSPC
-			if (!cv) {
-				cv = Cvar_Get( "r_debugSurfaceUpdate", "1", 0 );
-			}
-			if (cv->integer) {
-				debugPatchCollide = pc;
-				debugFacet = facet;
-			}
-#endif //BSPC
+			CM_RecordDebugFacet( tw, pc, facet );
 			pp = &pc->planes[facet->surfacePlane];
 
 			// calculate intersection with a slight pushoff
@@ -1558,21 +1545,20 @@ CM_TraceThroughPatchCollide
 void CM_TraceThroughPatchCollide( traceWork_t *tw, const struct patchCollide_s *pc ) {
 	int i, j, hit, hitnum;
 	float offset, enterFrac, leaveFrac, t;
-	patchPlane_t *pp;
-	facet_t	*facet;
+	const patchPlane_t *pp;
+	const facet_t *facet;
 	float plane[4], bestplane[4];
 	vec3_t startp, endp;
-#ifndef BSPC
-	static cvar_t *cv;
-#endif //BSPC
 
 	if ( !CM_BoundsIntersect( tw->bounds[0], tw->bounds[1],
 				pc->bounds[0], pc->bounds[1] ) ) {
 		return;
 	}
 
-	if (tw->isPoint) {
-		CM_TracePointThroughPatchCollide( tw, pc );
+	if ( tw->isPoint ) {
+		if ( tw->options & CM_TRACE_POINT_CURVES ) {
+			CM_TracePointThroughPatchCollide( tw, pc );
+		}
 		return;
 	}
 
@@ -1666,15 +1652,7 @@ void CM_TraceThroughPatchCollide( traceWork_t *tw, const struct patchCollide_s *
 				//if (enterFrac < 0) {
 				//	enterFrac = 0;
 				//}
-#ifndef BSPC
-				if (!cv) {
-					cv = Cvar_Get( "r_debugSurfaceUpdate", "1", 0 );
-				}
-				if (cv && cv->integer) {
-					debugPatchCollide = pc;
-					debugFacet = facet;
-				}
-#endif //BSPC
+				CM_RecordDebugFacet( tw, pc, facet );
 
 				tw->trace.fraction = enterFrac;
 				VectorCopy( bestplane, tw->trace.plane.normal );
@@ -1701,8 +1679,8 @@ CM_PositionTestInPatchCollide
 qboolean CM_PositionTestInPatchCollide( traceWork_t *tw, const struct patchCollide_s *pc ) {
 	int i, j;
 	float offset, t;
-	patchPlane_t *pp;
-	facet_t	*facet;
+	const patchPlane_t *pp;
+	const facet_t *facet;
 	float plane[4];
 	vec3_t startp;
 
@@ -1802,12 +1780,13 @@ void BotDrawDebugPolygons(void (*drawPoly)(int color, int numPoints, float *poin
 #endif
 
 void CM_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, float *points) ) {
-	static cvar_t	*cv;
 #ifndef BSPC
+	static cvar_t	*cv;
 	static cvar_t	*cv2;
 #endif
-	const patchCollide_t	*pc;
-	facet_t			*facet;
+	const patchCollide_t *pc;
+	const facet_t *facet, *highlight;
+	float debugSize = 2;
 	winding_t		*w;
 	int				i, j, k, n;
 	int				curplanenum, planenum, curinward, inward;
@@ -1829,7 +1808,7 @@ void CM_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, float *poin
 	}
 #endif
 
-	if ( !debugPatchCollide ) {
+	if ( cm_debugHit.generation != cm_mapGeneration || !cm_debugHit.patch ) {
 		return;
 	}
 
@@ -1837,8 +1816,10 @@ void CM_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, float *poin
 	if ( !cv ) {
 		cv = Cvar_Get( "cm_debugSize", "2", 0 );
 	}
+	debugSize = cv->value;
 #endif
-	pc = debugPatchCollide;
+	pc = cm_debugHit.patch;
+	highlight = cm_debugHit.facet;
 
 	for ( i = 0, facet = pc->facets ; i < pc->numFacets ; i++, facet++ ) {
 
@@ -1862,7 +1843,7 @@ void CM_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, float *poin
 				plane[3] = -plane[3];
 			}
 
-			plane[3] += cv->value;
+			plane[3] += debugSize;
 			//*
 			for (n = 0; n < 3; n++)
 			{
@@ -1894,7 +1875,7 @@ void CM_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, float *poin
 					plane[3] = -plane[3];
 				}
 		//			if ( !facet->borderNoAdjust[j] ) {
-					plane[3] -= cv->value;
+					plane[3] -= debugSize;
 		//			}
 				for (n = 0; n < 3; n++)
 				{
@@ -1907,7 +1888,7 @@ void CM_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, float *poin
 				ChopWindingInPlace( &w, plane, plane[3], 0.1f );
 			}
 			if ( w ) {
-				if ( facet == debugFacet ) {
+				if ( facet == highlight ) {
 					drawPoly( 4, w->numpoints, w->p[0] );
 					//Com_Printf("blue facet has %d border planes\n", facet->numBorders);
 				} else {
@@ -1920,8 +1901,8 @@ void CM_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, float *poin
 		}
 	}
 
-	// draw the debug block
-	{
+	// draw the first invalid block recorded by this map's patch builder
+	if ( debugBlock ) {
 		vec3_t			v[3];
 
 		VectorCopy( debugBlockPoints[0], v[0] );

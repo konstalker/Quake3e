@@ -626,6 +626,9 @@ Cvar_Set2
 */
 cvar_t *Cvar_Set2( const char *var_name, const char *value, qboolean force ) {
 	cvar_t	*var;
+#ifndef DEDICATED
+	qboolean queuedRendererValue = qfalse;
+#endif
 
 //	Com_DPrintf( "Cvar_Set2: %s %s\n", var_name, value );
 
@@ -701,6 +704,22 @@ cvar_t *Cvar_Set2( const char *var_name, const char *value, qboolean force ) {
 	else if ( strcmp( value, var->string ) == 0 )
 		return var;
 
+#ifndef DEDICATED
+	// Renderer cvars are stable for the entire replay, including their string
+	// storage. Only the window owner can take the GL context back.
+	if ( (var->group == CVG_RENDERER || !Q_stricmpn( var_name, "r_", 2 ) ||
+		  !Q_stricmp( var_name, "cg_shadows" ) || !Q_stricmp( var_name, "developer" ) ||
+		  !Q_stricmp( var_name, "com_frameStats" )) && Q_stricmp( var_name, "r_presentMode" ) ) {
+		if ( Com_OnPhysicsThread() ) {
+			CL_DeferRenderCvar( var_name, value, force );
+			return var;
+		}
+		queuedRendererValue = CL_QueueRenderGamma( var, value );
+		if ( !queuedRendererValue )
+			CL_SyncRenderer();
+	}
+#endif
+
 	// note what types of cvars have been modified (userinfo, archive, serverinfo, systeminfo)
 	cvar_modifiedFlags |= var->flags;
 
@@ -742,7 +761,10 @@ cvar_t *Cvar_Set2( const char *var_name, const char *value, qboolean force ) {
 
 	var->modified = qtrue;
 	var->modificationCount++;
-	cvar_group[ var->group ] = 1;
+#ifndef DEDICATED
+	if ( !queuedRendererValue )
+#endif
+		cvar_group[ var->group ] = 1;
 	
 	Z_Free( var->string ); // free the old value string
 	
@@ -1731,6 +1753,9 @@ void Cvar_Restart( qboolean unsetVM )
 {
 	cvar_t *curvar = cvar_vars;
 
+#ifndef DEDICATED
+	CL_SyncRenderer();
+#endif
 	while(curvar)
 	{
 		if((curvar->flags & CVAR_USER_CREATED) ||

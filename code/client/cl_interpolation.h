@@ -291,8 +291,8 @@ static void CL_InterpolateModels( unsigned time ) {
 }
 
 static void CL_InterpolateView( refdef_t *view ) {
-	const clCmdTiming_t *cmd = &cl.cmdTiming;
-	const playerState_t *ps = &cl.snap.ps;
+	const clCmdTiming_t *cmd = cl.draw.active ? &cl.draw.cmdTiming : &cl.cmdTiming;
+	const playerState_t *ps = cl.draw.active ? &cl.draw.snap.ps : &cl.snap.ps;
 	int age = (int)((unsigned)com_frameTime - cmd->time);
 
 	int cadence = cmd->rate ? cmd->rate : 1000 / MAX( 1, cmd->step );

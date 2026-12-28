@@ -25,7 +25,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "tr_types.h"
 #include "vulkan/vulkan.h"
 
-#define	REF_API_VERSION		10
+#define	REF_API_VERSION		13
 
 //
 // these are the functions exported by the refresh module
@@ -36,6 +36,14 @@ typedef enum {
 	REF_DESTROY_WINDOW,
 	REF_UNLOAD_DLL
 } refShutdownCode_t;
+
+typedef enum {
+	REF_MEDIA_MODEL,
+	REF_MEDIA_SKIN,
+	REF_MEDIA_SHADER,
+	REF_MEDIA_NOMIP
+} refMediaKind_t;
+
 
 typedef struct {
 	// called before the library is unloaded
@@ -121,7 +129,28 @@ typedef struct {
 	void	(*VertexLighting)( qboolean allowed );
 	void	(*SyncRender)( void );
 
+	// Async-capable renderers expose pending readback so screenshots and
+	// their filesystem/clipboard work stay on the main thread until done.
+	qboolean (*HasPendingCapture)( void );
 
+	// Software gamma can be applied on the worker, without reading the
+	// live r_gamma cvar or calling the window system to program a ramp.
+	qboolean (*CanSetColorMappingsAsync)( void );
+	void (*SetGammaValue)( float gamma );
+
+	// Optional cache-only lookup. May overlap frame replay, but not media
+	// registration, world loading or renderer restart/shutdown. Sets *handle
+	// only on qtrue; 0 means Register* would hit a cached failure.
+	qboolean (*FindRegisteredMedia)( refMediaKind_t kind, const char *name, qhandle_t *handle );
+
+	// Optional render-thread remap. No registration or command flush. Fails
+	// without changes if either family is not already known to RemapShader.
+	// A NULL offsetTime preserves the target's time offset.
+	qboolean (*RemapRegisteredShader)( const char *oldShader, const char *newShader, const char *offsetTime );
+
+	// Read-only preflight with the same threading rules as FindRegisteredMedia.
+	// A hit guarantees RemapRegisteredShader while the shader cache is unchanged.
+	qboolean (*CanRemapRegisteredShader)( const char *oldShader, const char *newShader );
 } refexport_t;
 
 //

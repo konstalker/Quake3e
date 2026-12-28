@@ -1123,7 +1123,7 @@ static void VK_SetLightParams( vkUniform_t *uniform, const dlight_t *dl ) {
 #else
 	if ( !glConfig.deviceSupportsGamma )
 #endif
-		VectorScale( dl->color, 2 * powf( r_intensity->value, r_gamma->value ), uniform->light.color);
+		VectorScale( dl->color, 2 * powf( r_intensity->value, r_gammaValue ), uniform->light.color);
 	else
 		VectorCopy( dl->color, uniform->light.color );
 

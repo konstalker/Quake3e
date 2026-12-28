@@ -217,13 +217,11 @@ CL_WriteDemoMessage
 Dumps the current net message, prefixed by the length
 ====================
 */
-static void CL_WriteDemoMessage( msg_t *msg, int headerBytes ) {
+static void CL_WriteDemoMessage( const msg_t *msg, int headerBytes ) {
 	int		len, swlen;
 
-	// write the packet sequence
-	len = clc.serverMessageSequence;
-	swlen = LittleLong( len );
-	FS_Write( &swlen, 4, clc.recordfile );
+	// The wire sequence is already little-endian and may trail the live ACK.
+	FS_Write( msg->data, 4, clc.recordfile );
 
 	// skip the packet sequencing information
 	len = msg->cursize - headerBytes;
@@ -232,6 +230,43 @@ static void CL_WriteDemoMessage( msg_t *msg, int headerBytes ) {
 	FS_Write( msg->data + headerBytes, len, clc.recordfile );
 }
 
+
+// Only control messages and recording I/O cross to the main thread. A
+// partially decoded message is a barrier: later deltas need its gamestate.
+static struct {
+	enum { PKT_OOB, PKT_CONTROL, PKT_RECORD, PKT_WRITTEN } kind;
+	netadr_t from;
+	int headerBytes;
+	msg_t msg;
+	byte data[MAX_MSGLEN_BUF];
+} mainPackets[32];
+
+static void CL_DeferPacket( const netadr_t *from, const msg_t *msg, int headerBytes, int kind ) {
+	int i = clc.pendingPackets++;
+	mainPackets[i].kind = kind;
+	mainPackets[i].from = *from;
+	mainPackets[i].headerBytes = headerBytes;
+	mainPackets[i].msg = *msg;
+	mainPackets[i].msg.data = mainPackets[i].data;
+	Com_Memcpy( mainPackets[i].data, msg->data, msg->cursize );
+}
+
+static void CL_FlushDemoPackets( void ) {
+	int i;
+	for ( i = 0; i < clc.pendingPackets; i++ ) {
+		if ( mainPackets[i].kind == PKT_RECORD ) {
+			CL_WriteDemoMessage( &mainPackets[i].msg, mainPackets[i].headerBytes );
+			mainPackets[i].kind = PKT_WRITTEN;
+		}
+	}
+}
+
+void CL_ResetNetworkEvents( void ) {
+	cl.workerBaselinesValid = qfalse;
+	CL_FlushDemoPackets();
+	clc.pendingPackets = 0;
+	clc.backendNetwork = qfalse;
+}
 
 /*
 ====================
@@ -248,6 +283,7 @@ void CL_StopRecord_f( void ) {
 		int protocol;
 		int	len, sequence;
 
+		CL_FlushDemoPackets();
 		// finish up
 		len = -1;
 		FS_Write( &len, 4, clc.recordfile );
@@ -313,7 +349,7 @@ static void CL_WriteServerCommands( msg_t *msg ) {
 		for ( i = clc.demoCommandSequence + 1 ; i <= clc.serverCommandSequence; i++ ) {
 			MSG_WriteByte( msg, svc_serverCommand );
 			MSG_WriteLong( msg, i );
-			MSG_WriteString( msg, clc.serverCommands[ i & (MAX_RELIABLE_COMMANDS-1) ] );
+			MSG_WriteString( msg, clc.serverCommands[ i & CL_SERVER_COMMAND_MASK ] );
 		}
 	}
 
@@ -748,12 +784,12 @@ void CL_ReadDemoMessage( void ) {
 		return;
 	}
 
-	clc.lastPacketTime = cls.realtime;
+	clc.lastPacketTime = Sys_Milliseconds();
 	buf.readcount = 0;
 
 	clc.demoCommandSequence = clc.serverCommandSequence;
 
-	CL_ParseServerMessage( &buf );
+	CL_ParseServerMessage( &buf, qfalse );
 
 	if ( clc.demorecording ) {
 		// track changes and write new message
@@ -995,6 +1031,7 @@ right before CL_ShutdownRef() so it is safe to clean hunk
 */
 static void CL_ShutdownVMs( void )
 {
+	CL_AbortRender();
 	// clear and mute all sounds until next registration
 	S_DisableSounds();
 
@@ -1092,7 +1129,7 @@ qboolean CL_MapLoading( void ) {
 		Com_Memset( cls.updateInfoString, 0, sizeof( cls.updateInfoString ) );
 		Com_Memset( clc.serverMessage, 0, sizeof( clc.serverMessage ) );
 		Com_Memset( &cl.gameState, 0, sizeof( cl.gameState ) );
-		clc.lastPacketSentTime = cls.realtime - RETRANSMIT_TIMEOUT; // send packet immediately
+		clc.lastPacketSentTime = Sys_Milliseconds() - RETRANSMIT_TIMEOUT; // send packet immediately
 		cls.framecount++;
 		SCR_UpdateScreen();
 	} else {
@@ -1122,10 +1159,10 @@ Called before parsing a gamestate
 =====================
 */
 void CL_ClearState( void ) {
-
-//	S_StopAllSounds();
-
+	Com_LockEngine();
+	CL_ResetSnapshotHistory();
 	Com_Memset( &cl, 0, sizeof( cl ) );
+	Com_UnlockEngine();
 }
 
 
@@ -1211,6 +1248,7 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 	}
 
 	cl_disconnecting = qtrue;
+	CL_AbortRender();
 
 	// Stop demo playback
 	if ( clc.demofile != FS_INVALID_HANDLE ) {
@@ -2747,7 +2785,8 @@ static qboolean CL_ConnectionlessPacket( const netadr_t *from, msg_t *msg ) {
 		Netchan_Setup( NS_CLIENT, &clc.netchan, from, Cvar_VariableIntegerValue( "net_qport" ), clc.challenge, clc.compat );
 
 		cls.state = CA_CONNECTED;
-		clc.lastPacketSentTime = cls.realtime - RETRANSMIT_TIMEOUT; // send first packet immediately
+		clc.lastPacketTime = Sys_Milliseconds();
+		clc.lastPacketSentTime = clc.lastPacketTime - RETRANSMIT_TIMEOUT; // send first packet immediately
 		return qtrue;
 	}
 
@@ -2814,13 +2853,11 @@ static qboolean CL_ConnectionlessPacket( const netadr_t *from, msg_t *msg ) {
 
 /*
 =================
-CL_PacketEvent
-
-A packet has arrived from the main event loop
+CL_ProcessPacket
 =================
 */
-void CL_PacketEvent( const netadr_t *from, msg_t *msg ) {
-	int		headerBytes;
+static void CL_ProcessPacket( const netadr_t *from, msg_t *msg, qboolean backend ) {
+	int		headerBytes, previousSequence;
 
 	if ( msg->cursize < 5 ) {
 		Com_DPrintf( "%s: Runt packet\n", NET_AdrToStringwPort( from ) );
@@ -2828,8 +2865,10 @@ void CL_PacketEvent( const netadr_t *from, msg_t *msg ) {
 	}
 
 	if ( *(int *)msg->data == -1 ) {
-		if ( CL_ConnectionlessPacket( from, msg ) )
-			clc.lastPacketTime = cls.realtime;
+		if ( backend )
+			CL_DeferPacket( from, msg, 0, PKT_OOB );
+		else if ( CL_ConnectionlessPacket( from, msg ) )
+			clc.lastPacketTime = Sys_Milliseconds();
 		return;
 	}
 
@@ -2859,18 +2898,83 @@ void CL_PacketEvent( const netadr_t *from, msg_t *msg ) {
 	// track the last message received so it can be returned in
 	// client messages, allowing the server to detect a dropped
 	// gamestate
+	previousSequence = clc.serverMessageSequence;
 	clc.serverMessageSequence = LittleLong( *(int32_t *)msg->data );
-
-	clc.lastPacketTime = cls.realtime;
-	CL_ParseServerMessage( msg );
+	clc.lastPacketTime = msg->receivedTime ? msg->receivedTime : Sys_Milliseconds();
+	switch ( CL_ParseServerMessage( msg, backend ) ) {
+	case CL_PARSE_STALE:
+		return;
+	case CL_PARSE_MAIN:
+		clc.serverMessageSequence = previousSequence;
+		CL_DeferPacket( from, msg, headerBytes, PKT_CONTROL );
+		return;
+	case CL_PARSE_DONE:
+		break;
+	}
 
 	//
 	// we don't know if it is ok to save a demo message until
 	// after we have parsed the frame
 	//
 	if ( clc.demorecording && !clc.demowaiting && !clc.demoplaying ) {
-		CL_WriteDemoMessage( msg, headerBytes );
+		if ( backend )
+			CL_DeferPacket( from, msg, headerBytes, PKT_RECORD );
+		else
+			CL_WriteDemoMessage( msg, headerBytes );
 	}
+}
+
+void CL_PacketEvent( const netadr_t *from, msg_t *msg ) {
+	CL_ProcessPacket( from, msg, qfalse );
+}
+
+// Called under the engine lock, before building this tick's outgoing ACK.
+qboolean CL_ReceivePacket( void ) {
+	byte data[MAX_MSGLEN_BUF];
+	msg_t msg;
+	netadr_t from;
+	int n = clc.pendingPackets;
+	if ( !clc.backendNetwork || cls.state != CA_ACTIVE || com_sv_running->integer ||
+		n == ARRAY_LEN( mainPackets ) || (n && mainPackets[n-1].kind == PKT_CONTROL) )
+		return qfalse;
+	MSG_Init( &msg, data, MAX_MSGLEN );
+	if ( !NET_GetClientPacket( &from, &msg ) )
+		return qfalse;
+	if ( msg.cursize )
+		CL_ProcessPacket( &from, &msg, qtrue );
+	return qtrue;
+}
+
+// Select a single socket owner for the entire frame. Connecting, demos,
+// local servers and the single-thread fallback use the normal main loop.
+qboolean CL_RunNetworkEvents( qboolean threaded ) {
+	int i;
+	for ( i = 0; i < clc.pendingPackets; i++ ) {
+		msg_t *msg = &mainPackets[i].msg;
+		switch ( mainPackets[i].kind ) {
+		case PKT_OOB:
+			CL_PacketEvent( &mainPackets[i].from, msg );
+			break;
+		case PKT_CONTROL:
+			clc.serverMessageSequence = LittleLong( *(int32_t *)msg->data );
+			CL_ParseServerCommands( msg, qfalse );
+			if ( clc.demorecording && !clc.demowaiting && !clc.demoplaying )
+				CL_WriteDemoMessage( msg, mainPackets[i].headerBytes );
+			break;
+		case PKT_RECORD:
+			CL_WriteDemoMessage( msg, mainPackets[i].headerBytes );
+			mainPackets[i].kind = PKT_WRITTEN;
+			break;
+		case PKT_WRITTEN:
+			break;
+		}
+	}
+	clc.pendingPackets = 0;
+	clc.backendNetwork = threaded && cls.state == CA_ACTIVE && !clc.demoplaying &&
+		!com_sv_running->integer && !NET_IsLocalAddress( &clc.netchan.remoteAddress );
+	if ( !clc.backendNetwork )
+		cl.workerBaselinesValid = qfalse;
+	return clc.backendNetwork;
 }
 
 
@@ -2885,7 +2989,7 @@ static void CL_CheckTimeout( void ) {
 	//
 	if ( ( !CL_CheckPaused() || !sv_paused->integer )
 		&& cls.state >= CA_CONNECTED && cls.state != CA_CINEMATIC
-		&& cls.realtime - clc.lastPacketTime > cl_timeout->integer * 1000 ) {
+		&& (int)((unsigned)Sys_Milliseconds() - clc.lastPacketTime) > cl_timeout->integer * 1000 ) {
 		if ( ++cl.timeoutcount > 5 ) { // timeoutcount saves debugger
 			Com_Printf( "\nServer connection timed out.\n" );
 			Cvar_Set( "com_errorMessage", "Server connection timed out." );
@@ -2975,11 +3079,10 @@ CL_Frame
 */
 void CL_Frame( int msec, int realMsec ) {
 
-	// most of CL_Frame touches shared client/VM/cvar state that
-	// the physics thread also accesses; hold the engine lock,
-	// except around SCR_UpdateScreen (GPU submission must not
-	// block physics, and physics must not block the swap)
+	// Most of CL_Frame touches shared state. SCR_UpdateScreen takes
+	// the lock for scene construction as needed, not for submission.
 	Com_LockEngine();
+	Com_CheckWorkerError();
 
 #ifdef USE_CURL
 	if ( download.cURL ) {
@@ -2991,10 +3094,6 @@ void CL_Frame( int msec, int realMsec ) {
 		Com_UnlockEngine();
 		return;
 	}
-
-	// Until Com_Frame takes the lock again, the main thread won't poll
-	// UDP. Let the command worker timestamp datagrams during GPU waits.
-	NET_SetRenderBusy( qtrue );
 
 	// save the msec before checking pause
 	cls.realFrametime = realMsec;
@@ -3114,12 +3213,21 @@ void CL_Frame( int msec, int realMsec ) {
 	// decide on the serverTime to render
 	CL_SetCGameTime();
 
-	// SCR_UpdateScreen locks its frontend. Don't queue for the engine
-	// lock again between GPU submission and main-thread-only work.
+	// Prediction and scene construction still run in the VM here. In live
+	// play only the immutable graphics commands go to the display worker.
 	cls.framecount++;
 	Com_UnlockEngine();
-	SCR_UpdateScreen();
-	S_Update( realMsec );
+	if ( Com_MeasureGameWork() ) {
+		int64_t start = Sys_Microseconds();
+		SCR_UpdateScreen();
+		Com_RecordGameWork( qfalse, Sys_Microseconds() - start );
+		start = Sys_Microseconds();
+		S_Update( realMsec );
+		Com_RecordGameWork( qtrue, Sys_Microseconds() - start );
+	} else {
+		SCR_UpdateScreen();
+		S_Update( realMsec );
+	}
 	SCR_RunCinematic();
 	Con_RunConsole();
 }
@@ -3176,6 +3284,7 @@ static void CL_ShutdownRef( refShutdownCode_t code ) {
 	if ( re.Shutdown ) {
 		re.Shutdown( code );
 	}
+	CL_ShutdownRenderQueue();
 
 #ifdef USE_RENDERER_DLOPEN
 	if ( rendererLib ) {
@@ -3318,17 +3427,7 @@ CL_ScaledMilliseconds
 ============
 */
 int CL_ScaledMilliseconds( void ) {
-	return Sys_Milliseconds()*com_timescale->value;
-}
-
-
-/*
-============
-CL_IsMinimized
-============
-*/
-static qboolean CL_IsMininized( void ) {
-	return gw_minimized;
+	return CL_RenderMilliseconds();
 }
 
 
@@ -3354,12 +3453,37 @@ static void CL_SetScaling( float factor, int captureWidth, int captureHeight ) {
 }
 
 
-// Swapchain recreation can publish cvars from EndFrame, outside the
-// frontend lock. Serialize the cvar update, not the driver call.
 static void CL_RefSetCvar( const char *name, const char *value ) {
+	if ( CL_OnRenderThread() ) {
+		if ( !strcmp( name, "r_presentMode" ) )
+			CL_RenderPresentMode( value );
+		else if ( !strcmp( name, "r_bloom" ) && !strcmp( value, "0" ) )
+			CL_RenderDisableBloom();
+		else
+			Com_Error( ERR_DROP, "Unexpected renderer cvar update: %s", name );
+		return;
+	}
 	Com_LockEngine();
 	Cvar_Set( name, value );
 	Com_UnlockEngine();
+}
+
+static void CL_DrawDebugSurface( void (*drawPoly)(int color, int numPoints, float *points) ) {
+	if ( CL_OnRenderThread() )
+		return; // Debug draws use the synchronous frame path and live bot state.
+	Com_LockEngine();
+	CM_DrawDebugSurface( drawPoly );
+	Com_UnlockEngine();
+}
+
+static int CL_RefCvarInteger( const char *name ) {
+	if ( !CL_OnRenderThread() )
+		return Cvar_VariableIntegerValue( name );
+	// Swapchain recreation reads this stable cvar by pointer, not through
+	// the hash table the game/physics threads may be changing.
+	if ( !strcmp( name, "r_swapInterval" ) )
+		return r_swapInterval->integer;
+	Com_Error( ERR_DROP, "Unexpected renderer cvar query: %s", name );
 }
 
 #ifdef USE_RENDERER_DLOPEN
@@ -3429,7 +3553,7 @@ static void CL_InitRef( void ) {
 
 	Com_Memset( &rimp, 0, sizeof( rimp ) );
 
-	rimp.Cmd_AddCommand = Cmd_AddCommand;
+	rimp.Cmd_AddCommand = Cmd_AddRendererCommand;
 	rimp.Cmd_RemoveCommand = Cmd_RemoveCommand;
 	rimp.Cmd_Argc = Cmd_Argc;
 	rimp.Cmd_Argv = Cmd_Argv;
@@ -3451,7 +3575,7 @@ static void CL_InitRef( void ) {
 	rimp.Hunk_GetTempMemory = Hunk_GetTempMemory;
 
 	rimp.CM_ClusterPVS = CM_ClusterPVS;
-	rimp.CM_DrawDebugSurface = CM_DrawDebugSurface;
+	rimp.CM_DrawDebugSurface = CL_DrawDebugSurface;
 
 	rimp.FS_ReadFile = FS_ReadFile;
 	rimp.FS_FreeFile = FS_FreeFile;
@@ -3468,7 +3592,7 @@ static void CL_InitRef( void ) {
 	rimp.Cvar_SetDescription = Cvar_SetDescription;
 	rimp.Cvar_VariableStringBuffer = Cvar_VariableStringBuffer;
 	rimp.Cvar_VariableString = Cvar_VariableString;
-	rimp.Cvar_VariableIntegerValue = Cvar_VariableIntegerValue;
+	rimp.Cvar_VariableIntegerValue = CL_RefCvarInteger;
 
 	rimp.Cvar_SetGroup = Cvar_SetGroup;
 	rimp.Cvar_CheckGroup = Cvar_CheckGroup;
@@ -3485,7 +3609,7 @@ static void CL_InitRef( void ) {
 	rimp.CL_SaveJPG = CL_SaveJPG;
 	rimp.CL_LoadJPG = CL_LoadJPG;
 
-	rimp.CL_IsMinimized = CL_IsMininized;
+	rimp.CL_IsMinimized = CL_RenderMinimized;
 	rimp.CL_SetScaling = CL_SetScaling;
 
 	rimp.Sys_SetClipboardBitmap = Sys_SetClipboardBitmap;
@@ -3520,6 +3644,7 @@ static void CL_InitRef( void ) {
 	}
 
 	re = *ret;
+	CL_InitRenderQueue();
 
 	// unpause so the cgame definitely gets a snapshot and renders a frame
 	Cvar_Set( "cl_paused", "0" );

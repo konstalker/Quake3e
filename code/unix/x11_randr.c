@@ -505,7 +505,7 @@ void RandR_UpdateMonitor( int x, int y, int w, int h )
 
 		if ( glw_state.randr_gamma && gammaSet && re.SetColorMappings )
 		{
-			re.SetColorMappings();
+			CL_RequestColorMappings();
 		}
 	}
 }

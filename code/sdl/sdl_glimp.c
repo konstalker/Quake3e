@@ -729,6 +729,29 @@ void GLimp_Init( glconfig_t *config )
 }
 
 
+qboolean GLimp_SetCurrent( qboolean bind )
+{
+#ifdef USE_OPENGL_API
+	if ( !SDL_glContext )
+		return qtrue;
+
+#if defined(MACOS_X) || defined(__APPLE__)
+	// Keep Cocoa OpenGL rendering on the main thread.
+	(void)bind;
+	return qfalse;
+#else
+	if ( !SDL_window )
+		return qfalse;
+
+	return SDL_GL_MakeCurrent( SDL_window, bind ? SDL_glContext : NULL ) == 0 ? qtrue : qfalse;
+#endif
+#else
+	(void)bind;
+	return qtrue;
+#endif
+}
+
+
 /*
 ===============
 GLimp_EndFrame

@@ -900,6 +900,9 @@ static intptr_t CL_UISystemCalls( intptr_t *args ) {
 		return 0;
 
 	case UI_R_ADDPOLYTOSCENE:
+		if ( !args[1] || args[2] <= 0 )
+			return 0;
+		VM_CHECKBOUNDS3( uivm, args[3], args[2], sizeof( polyVert_t ) );
 		re.AddPolyToScene( args[1], args[2], VMA(3), 1 );
 		return 0;
 

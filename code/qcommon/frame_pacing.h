@@ -114,7 +114,10 @@ static ID_INLINE int64_t Frame_Wait( int64_t deadline, int chunkUs, qboolean bac
 		int64_t target, start;
 		int timeout;
 		if ( background ) {
-			pollNet( (int)(deadline - now) );
+			if ( pollNet )
+				pollNet( (int)(deadline - now) );
+			else
+				Sys_SleepUs( (int)(deadline - now) );
 			polled = qtrue;
 			now = Sys_Microseconds();
 			continue;
@@ -131,7 +134,7 @@ static ID_INLINE int64_t Frame_Wait( int64_t deadline, int chunkUs, qboolean bac
 #ifndef _WIN32
 		// Keep select wakeups for longer waits. Winsock select cannot
 		// reliably sleep for fractional milliseconds.
-		if ( target - now > 1000 ) {
+		if ( pollNet && target - now > 1000 ) {
 			int64_t budget = target - now - FRAME_PACKET_GUARD_US;
 			pollNet( budget > chunkUs ? chunkUs : (int)budget );
 			polled = qtrue;
@@ -139,7 +142,7 @@ static ID_INLINE int64_t Frame_Wait( int64_t deadline, int chunkUs, qboolean bac
 			continue;
 		}
 #endif
-		if ( !polled || deadline - now > FRAME_PACKET_GUARD_US ) {
+		if ( pollNet && (!polled || deadline - now > FRAME_PACKET_GUARD_US) ) {
 			pollNet( 0 );
 			polled = qtrue;
 			now = Sys_Microseconds();
@@ -157,7 +160,7 @@ static ID_INLINE int64_t Frame_Wait( int64_t deadline, int chunkUs, qboolean bac
 			break;
 		}
 	}
-	if ( !polled )
+	if ( pollNet && !polled )
 		pollNet( 0 );
 	return Frame_WaitTail( deadline );
 }

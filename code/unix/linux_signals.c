@@ -25,8 +25,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include <execinfo.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #endif
+#include <unistd.h>
 
 #include "../qcommon/q_shared.h"
 #include "../qcommon/qcommon.h"
@@ -41,6 +41,13 @@ extern void NORETURN Sys_Exit( int code );
 static void signal_handler( int sig )
 {
 	char msg[32];
+
+#ifndef DEDICATED
+	// Do not try to join the renderer or free VM state from a signal
+	// delivered on a worker thread.
+	if ( CL_OnRenderThread() || Com_OnPhysicsThread() )
+		_exit( 128 + sig );
+#endif
 
 	if ( signalcaught == qtrue )
 	{

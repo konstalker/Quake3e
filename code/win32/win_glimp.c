@@ -966,7 +966,7 @@ void UpdateMonitorInfo( const RECT *target )
 					w, h, x, y, WtoA( mInfo.szDevice ) );
 
 				if ( gammaSet && re.SetColorMappings ) {
-					re.SetColorMappings();
+					CL_RequestColorMappings();
 				}
 		}
 
@@ -1274,6 +1274,9 @@ fail:
 }
 
 
+static int swapIntervalGeneration;
+
+
 static void GLimp_SwapBuffers( void ) 
 {
 	if ( !SwapBuffers( glw_state.hDC ) )
@@ -1291,8 +1294,8 @@ void GLimp_EndFrame( void )
 	//
 	// swapinterval stuff
 	//
-	if ( r_swapInterval->modified ) {
-		r_swapInterval->modified = qfalse;
+	if ( swapIntervalGeneration != r_swapInterval->modificationCount ) {
+		swapIntervalGeneration = r_swapInterval->modificationCount;
 
 		if ( qwglSwapIntervalEXT && qwglSwapIntervalEXT( r_swapInterval->integer ) ) {
 			Com_SetSwapIntervalActive( r_swapInterval->integer != 0 );
@@ -1332,6 +1335,19 @@ static qboolean GLW_StartOpenGL( void )
 }
 #endif // USE_OPENGL_API
 
+qboolean GLimp_SetCurrent( qboolean bind )
+{
+#ifdef USE_OPENGL_API
+	if ( glw_state.hGLRC ) {
+		if ( !glw_state.hDC || !qwglMakeCurrent )
+			return qfalse;
+		return qwglMakeCurrent( bind ? glw_state.hDC : NULL, bind ? glw_state.hGLRC : NULL ) ? qtrue : qfalse;
+	}
+#else
+	(void)bind;
+#endif
+	return qtrue;
+}
 
 /*
 ** Sys_DisplayRefreshRateMilliHz
@@ -1419,7 +1435,7 @@ void GLimp_Init( glconfig_t *config )
 
 	if ( qwglSwapIntervalEXT ) {
 		Com_Printf( "...using WGL_EXT_swap_control\n" );
-		r_swapInterval->modified = qtrue; // force a set next frame
+		swapIntervalGeneration = -1; // apply to the new context
 	} else {
 		Com_Printf( "...WGL_EXT_swap_control not found\n" );
 	}

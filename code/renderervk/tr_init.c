@@ -148,6 +148,7 @@ cvar_t	*r_textureMode;
 cvar_t	*r_offsetFactor;
 cvar_t	*r_offsetUnits;
 cvar_t	*r_gamma;
+float r_gammaValue;
 cvar_t	*r_intensity;
 cvar_t	*r_lockpvs;
 cvar_t	*r_noportals;
@@ -1621,6 +1622,7 @@ static void R_Register( void )
 	ri.Cvar_SetGroup( r_textureMode, CVG_RENDERER );
 	r_gamma = ri.Cvar_Get( "r_gamma", "1", CVAR_ARCHIVE_ND );
 	ri.Cvar_CheckRange( r_gamma, "0.5", "3", CV_FLOAT );
+	r_gammaValue = r_gamma->value;
 	ri.Cvar_SetDescription( r_gamma, "Gamma correction factor." );
 	ri.Cvar_SetGroup( r_gamma, CVG_RENDERER );
 	r_facePlaneCull = ri.Cvar_Get ("r_facePlaneCull", "1", CVAR_ARCHIVE_ND );
@@ -2038,6 +2040,35 @@ static void RE_EndRegistration( void ) {
 GetRefAPI
 @@@@@@@@@@@@@@@@@@@@@
 */
+static void RE_SetGammaValue( float gamma ) {
+	R_UpdateColorMappings( gamma );
+#ifdef USE_VULKAN
+	vk_update_post_process_pipelines();
+#endif
+}
+
+static qboolean RE_HasPendingCapture( void ) {
+	return backEnd.screenshotMask != 0;
+}
+
+static qboolean RE_FindRegisteredMedia( refMediaKind_t kind, const char *name, qhandle_t *handle ) {
+	if ( !tr.registered || !handle || !name || !name[0] || strlen( name ) >= MAX_QPATH ) {
+		return qfalse;
+	}
+
+	switch ( kind ) {
+	case REF_MEDIA_MODEL:
+		return R_FindRegisteredModel( name, handle );
+	case REF_MEDIA_SKIN:
+		return R_FindRegisteredSkin( name, handle );
+	case REF_MEDIA_SHADER:
+	case REF_MEDIA_NOMIP:
+		return R_FindRegisteredShader( name, handle );
+	default:
+		return qfalse;
+	}
+}
+
 #ifdef USE_RENDERER_DLOPEN
 Q_EXPORT refexport_t* QDECL GetRefAPI ( int apiVersion, refimport_t *rimp ) {
 #else
@@ -2105,6 +2136,12 @@ refexport_t *GetRefAPI ( int apiVersion, refimport_t *rimp ) {
 	re.GetConfig = RE_GetConfig;
 	re.VertexLighting = RE_VertexLighting;
 	re.SyncRender = RE_SyncRender;
+	re.HasPendingCapture = RE_HasPendingCapture;
+	re.CanSetColorMappingsAsync = RE_CanSetColorMappingsAsync;
+	re.SetGammaValue = RE_SetGammaValue;
+	re.FindRegisteredMedia = RE_FindRegisteredMedia;
+	re.RemapRegisteredShader = RE_RemapRegisteredShader;
+	re.CanRemapRegisteredShader = RE_CanRemapRegisteredShader;
 
 	return &re;
 }

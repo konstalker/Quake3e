@@ -140,6 +140,15 @@ extern int				s_soundtime;		// sample PAIRS
 
 extern int				CL_ScaledMilliseconds( void );
 
+// Video shaders call back into the decoder and sound system during rendering.
+qboolean CIN_HasVideos( void ) {
+	int i;
+	for ( i = 0; i < MAX_VIDEO_HANDLES; i++ )
+		if ( cinTable[i].fileName[0] )
+			return qtrue;
+	return qfalse;
+}
+
 void CIN_CloseAllVideos( void ) {
 	int		i;
 
@@ -1357,6 +1366,11 @@ e_status CIN_RunCinematic( int handle )
 	int start = 0;
 	int thisTime = 0;
 
+	// Async frames cannot contain live video; a shader can retain a handle
+	// that has already closed. Never touch the codec from that replay.
+	if ( CL_OnRenderThread() )
+		return FMV_EOF;
+
 	if (handle < 0 || handle>= MAX_VIDEO_HANDLES || cinTable[handle].status == FMV_EOF) return FMV_EOF;
 
 	if (cin.currentHandle != handle) {
@@ -1429,6 +1443,9 @@ int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBi
 	char	name[MAX_OSPATH];
 	int		i;
 
+	if ( CL_OnRenderThread() )
+		return -1;
+
 	if (strchr(arg, '/') == NULL && strchr(arg, '\\') == NULL) {
 		Com_sprintf (name, sizeof(name), "video/%s", arg);
 	} else {
@@ -1443,6 +1460,7 @@ int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBi
 		}
 	}
 
+	CL_SyncRenderer();
 	Com_DPrintf("CIN_PlayCinematic( %s )\n", arg);
 
 	Com_Memset(&cin, 0, sizeof(cinematics_t) );
@@ -1700,6 +1718,8 @@ void SCR_StopCinematic( void ) {
 
 
 void CIN_UploadCinematic( int handle ) {
+	if ( CL_OnRenderThread() )
+		return;
 	if (handle >= 0 && handle < MAX_VIDEO_HANDLES) {
 		if (!cinTable[handle].buf) {
 			return;

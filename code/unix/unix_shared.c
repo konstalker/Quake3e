@@ -86,11 +86,18 @@ void Sys_SleepUs( int usec )
 
 /*
 ==================
-Sys_CreateMutex / Sys_CreateThread (pthread)
+Sys_CreateMutex / Sys_CreateWake / Sys_CreateThread (pthread)
 ==================
 */
 struct sysMutex_s {
 	pthread_mutex_t	mutex;
+};
+
+struct sysWake_s {
+	pthread_mutex_t	mutex;
+	pthread_cond_t	cond;
+	clockid_t	clock;
+	qboolean	pending;
 };
 
 struct sysThread_s {
@@ -127,6 +134,145 @@ void Sys_LockMutex( sysMutex_t *m ) {
 
 void Sys_UnlockMutex( sysMutex_t *m ) {
 	pthread_mutex_unlock( &m->mutex );
+}
+
+static int Sys_InitWakeCond( sysWake_t *w ) {
+#if !defined(__APPLE__) && defined(_POSIX_CLOCK_SELECTION) && _POSIX_CLOCK_SELECTION >= 0
+	pthread_condattr_t attr;
+
+	if ( pthread_condattr_init( &attr ) == 0 ) {
+		int err = pthread_condattr_setclock( &attr, CLOCK_MONOTONIC );
+		if ( err == 0 )
+			err = pthread_cond_init( &w->cond, &attr );
+		pthread_condattr_destroy( &attr );
+		if ( err == 0 ) {
+			w->clock = CLOCK_MONOTONIC;
+			return 0;
+		}
+	}
+#endif
+	// Darwin has a relative wait; other systems without clock selection use realtime.
+	w->clock = CLOCK_REALTIME;
+	return pthread_cond_init( &w->cond, NULL );
+}
+
+sysWake_t *Sys_CreateWake( void ) {
+	sysWake_t	*w;
+
+	w = malloc( sizeof( *w ) );
+	if ( !w ) {
+		return NULL;
+	}
+	if ( pthread_mutex_init( &w->mutex, NULL ) != 0 ) {
+		free( w );
+		return NULL;
+	}
+	if ( Sys_InitWakeCond( w ) != 0 ) {
+		pthread_mutex_destroy( &w->mutex );
+		free( w );
+		return NULL;
+	}
+	w->pending = qfalse;
+	return w;
+}
+
+void Sys_SignalWake( sysWake_t *w ) {
+	pthread_mutex_lock( &w->mutex );
+	if ( !w->pending ) {
+		w->pending = qtrue;
+		pthread_cond_signal( &w->cond );
+	}
+	pthread_mutex_unlock( &w->mutex );
+}
+
+void Sys_WaitWake( sysWake_t *w ) {
+	pthread_mutex_lock( &w->mutex );
+	while ( !w->pending ) {
+		pthread_cond_wait( &w->cond, &w->mutex );
+	}
+	w->pending = qfalse;
+	pthread_mutex_unlock( &w->mutex );
+}
+
+static void Sys_AddWakeTime( struct timespec *ts, int64_t usec ) {
+	int64_t sec = (int64_t)ts->tv_sec + usec / 1000000;
+	long nsec = ts->tv_nsec + (long)(usec % 1000000) * 1000;
+
+	sec += nsec / 1000000000L;
+	nsec %= 1000000000L;
+	// Keep the timespec representable on systems with 32-bit time_t.
+	if ( sizeof( time_t ) < sizeof( int64_t ) && sec > INT32_MAX ) {
+		sec = INT32_MAX;
+		nsec = 999999999L;
+	}
+	ts->tv_sec = (time_t)sec;
+	ts->tv_nsec = nsec;
+}
+
+static void Sys_WaitWakeCond( sysWake_t *w, int64_t deadlineUs ) {
+	int64_t now = Sys_Microseconds();
+#ifndef __APPLE__
+	struct timespec ts = { 0, 0 };
+#endif
+
+	if ( deadlineUs <= now )
+		return;
+#ifndef __APPLE__
+	if ( w->clock == CLOCK_MONOTONIC ) {
+		Sys_AddWakeTime( &ts, deadlineUs );
+	} else {
+		// Use one deadline in the condvar's clock, even across spurious wakes.
+		if ( clock_gettime( w->clock, &ts ) != 0 )
+			return;
+		Sys_AddWakeTime( &ts, deadlineUs - now );
+	}
+#endif
+
+	do {
+		int err;
+#ifdef __APPLE__
+		struct timespec ts = { 0, 0 };
+
+		Sys_AddWakeTime( &ts, deadlineUs - now );
+		err = pthread_cond_timedwait_relative_np( &w->cond, &w->mutex, &ts );
+#else
+		err = pthread_cond_timedwait( &w->cond, &w->mutex, &ts );
+#endif
+		if ( err && err != EINTR )
+			break;
+#ifdef __APPLE__
+		now = Sys_Microseconds();
+		if ( deadlineUs <= now )
+			break;
+#endif
+	} while ( !w->pending );
+}
+
+qboolean Sys_WaitWakeUntil( sysWake_t *w, int64_t deadlineUs ) {
+	qboolean pending;
+
+	if ( pthread_mutex_lock( &w->mutex ) != 0 )
+		return qfalse;
+	if ( !w->pending )
+		Sys_WaitWakeCond( w, deadlineUs );
+	// The signal may have latched while a timed-out waiter reacquired the mutex.
+	pending = w->pending;
+	w->pending = qfalse;
+	pthread_mutex_unlock( &w->mutex );
+	return pending;
+}
+
+void Sys_WaitWakeTimeout( sysWake_t *w, int usec ) {
+	if ( usec > 0 )
+		Sys_WaitWakeUntil( w, Sys_Microseconds() + usec );
+}
+
+void Sys_DestroyWake( sysWake_t *w ) {
+	if ( w ) {
+		pthread_cond_destroy( &w->cond );
+		pthread_mutex_destroy( &w->mutex );
+		free( w );
+	}
 }
 
 static void *Sys_ThreadMain( void *arg ) {

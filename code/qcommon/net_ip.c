@@ -159,26 +159,6 @@ typedef union socks5_udp_request_s {
 static qboolean usingSocks = qfalse;
 static int networkingEnabled = 0;
 
-#ifndef DEDICATED
-// The command worker may read nonblocking sockets while the main thread
-// submits graphics. Only the main thread may parse packets (VM, FS, video).
-static struct {
-	netadr_t from;
-	msg_t msg;
-	byte data[MAX_MSGLEN_BUF];
-} inbox[32];
-static unsigned inboxHead, inboxCount;
-static qboolean renderBusy;
-
-void NET_SetRenderBusy( qboolean busy ) {
-	renderBusy = busy;
-}
-
-void NET_ClearInbox( void ) {
-	renderBusy = qfalse;
-	inboxHead = inboxCount = 0;
-}
-#endif
 
 static cvar_t	*net_enabled;
 
@@ -1814,7 +1794,7 @@ static void NET_Config( qboolean enableNetworking ) {
 
 	if( stop ) {
 #ifndef DEDICATED
-		NET_ClearInbox();
+		CL_ResetNetworkEvents();
 #endif
 		if ( ip_socket != INVALID_SOCKET ) {
 			closesocket( ip_socket );
@@ -1898,28 +1878,24 @@ void NET_Shutdown( void ) {
 }
 
 
+static qboolean NET_DropSim( void ) {
+	return net_dropsim->value > 0.0f && net_dropsim->value <= 100.0f &&
+		rand() < (int)(((double)RAND_MAX) / 100.0 * net_dropsim->value);
+}
+
 #ifndef DEDICATED
-// Both the ownership handoff and this call are under the engine lock.
-// Never wait for data or overwrite older datagrams during a command step.
-void NET_StagePackets( void ) {
-	int i;
-	if ( !renderBusy || !networkingEnabled )
-		return;
-	for ( i = 0; i < 4 && inboxCount < ARRAY_LEN( inbox ); i++ ) {
-		unsigned slot = (inboxHead + inboxCount) % ARRAY_LEN( inbox );
-		msg_t *msg = &inbox[slot].msg;
-		MSG_Init( msg, inbox[slot].data, MAX_MSGLEN );
-		if ( !NET_GetPacket( &inbox[slot].from, msg, NULL ) )
-			break;
-		msg->receivedTime = Sys_Milliseconds();
-		inboxCount++;
-	}
+qboolean NET_GetClientPacket( netadr_t *from, msg_t *msg ) {
+	if ( !networkingEnabled || !NET_GetPacket( from, msg, NULL ) )
+		return qfalse;
+	msg->receivedTime = Sys_Milliseconds();
+	if ( NET_DropSim() )
+		msg->cursize = 0;
+	return qtrue;
 }
 #endif
 
 static void NET_DispatchPacket( const netadr_t *from, msg_t *msg ) {
-	if ( net_dropsim->value > 0.0f && net_dropsim->value <= 100.0f &&
-		rand() < (int)(((double)RAND_MAX) / 100.0 * net_dropsim->value) )
+	if ( NET_DropSim() )
 		return;
 #ifdef DEDICATED
 	Com_RunAndTimeServerPacket( from, msg );
@@ -1938,15 +1914,7 @@ static qboolean NET_Event( const fd_set *fdr ) {
 	byte data[MAX_MSGLEN_BUF];
 	netadr_t from;
 	msg_t msg;
-#ifndef DEDICATED
-	if ( inboxCount ) {
-		unsigned slot = inboxHead;
-		inboxHead = (inboxHead + 1) % ARRAY_LEN( inbox );
-		inboxCount--;
-		NET_DispatchPacket( &inbox[slot].from, &inbox[slot].msg );
-		return qtrue;
-	}
-#endif
+
 	MSG_Init( &msg, data, MAX_MSGLEN );
 	if ( !NET_GetPacket( &from, &msg, fdr ) )
 		return qfalse;
@@ -2023,13 +1991,7 @@ static qboolean NET_Wait( int timeout, fd_set *fdr )
 // Dedicated and idle loops drain all ready datagrams. Return qfalse on data.
 qboolean NET_Sleep( int timeout ) {
 	fd_set fdr;
-#ifndef DEDICATED
-	if ( inboxCount ) {
-		while ( NET_Event( NULL ) )
-			;
-		return qfalse;
-	}
-#endif
+
 	if ( !NET_Wait( timeout, &fdr ) )
 		return qtrue;
 	while ( NET_Event( &fdr ) )
@@ -2048,7 +2010,7 @@ int NET_PollFrame( int timeout, int64_t deadline, int64_t *dispatchUs ) {
 	int count = 0;
 	if ( dispatchUs )
 		*dispatchUs = 0;
-	if ( !inboxCount && timeout > 0 ) {
+	if ( timeout > 0 ) {
 		if ( !NET_Wait( timeout, &fdr ) )
 			return 0;
 		ready = &fdr;
