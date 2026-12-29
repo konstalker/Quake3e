@@ -2900,6 +2900,8 @@ static void CL_ProcessPacket( const netadr_t *from, msg_t *msg, qboolean backend
 	// gamestate
 	previousSequence = clc.serverMessageSequence;
 	clc.serverMessageSequence = LittleLong( *(int32_t *)msg->data );
+	if ( backend )
+		Com_RecordServerMessage( (int)((unsigned)msg->receivedTime - clc.lastPacketTime), clc.netchan.dropped );
 	clc.lastPacketTime = msg->receivedTime ? msg->receivedTime : Sys_Milliseconds();
 	switch ( CL_ParseServerMessage( msg, backend ) ) {
 	case CL_PARSE_STALE:
@@ -3212,6 +3214,8 @@ void CL_Frame( int msec, int realMsec ) {
 
 	// decide on the serverTime to render
 	CL_SetCGameTime();
+	if ( clc.backendNetwork && cl.snap.valid )
+		Com_RecordPlaybackLead( (int)((unsigned)cl.serverTime - cl.snap.serverTime) );
 
 	// Prediction and scene construction still run in the VM here. In live
 	// play only the immutable graphics commands go to the display worker.
@@ -4064,7 +4068,7 @@ void CL_Init( void ) {
 
 	cl_autoNudge = Cvar_Get( "cl_autoNudge", "0", CVAR_TEMP );
 	Cvar_CheckRange( cl_autoNudge, "0", "1", CV_FLOAT );
-	Cvar_SetDescription( cl_autoNudge, "Automatic time nudge that uses your average ping as the time nudge, values:\n  0 - use fixed \\cl_timeNudge\n (0..1] - factor of median average ping to use as timenudge\n" );
+	Cvar_SetDescription( cl_autoNudge, "Automatic time nudge, smoothed during live remote play:\n  0 - use fixed \\cl_timeNudge\n (0..1] - fraction of the median valid ping\n" );
 	cl_timeNudge = Cvar_Get( "cl_timeNudge", "0", CVAR_TEMP );
 	Cvar_CheckRange( cl_timeNudge, "-30", "30", CV_INTEGER );
 	Cvar_SetDescription( cl_timeNudge, "Allows more or less latency to be added in the interest of better smoothness or better responsiveness." );

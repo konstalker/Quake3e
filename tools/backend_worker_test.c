@@ -21,7 +21,8 @@ void Test_InitCommon( void ) {
 }
 
 void Test_GamePacing( int displayFPS, int expectedTickFPS, qboolean backendNetwork ) {
-	static cvar_t cap, off, yield = { .integer = 1 };
+	// Keep waits within one 500 Hz tick; this fixture has no SDL event pump.
+	static cvar_t cap, off, yield = { .integer = 2 };
 	cap.integer = displayFPS;
 	com_maxfps = &cap;
 	com_fpsSync = com_maxfpsUnfocused = &off;
@@ -33,7 +34,13 @@ void Test_GamePacing( int displayFPS, int expectedTickFPS, qboolean backendNetwo
 	assert( com_pacer.rate == expectedTickFPS * 1000 );
 }
 
+void Test_PaceRemote( void ) {
+	com_frameTime = Com_PaceFrame( qfalse, qtrue );
+}
+
 void Test_StartWorker( void ) {
+	static cvar_t stats = { .integer = 1 };
+	com_frameStats = &stats;
 	com_physicsThread = Sys_CreateThread( "physics", Com_PhysicsThread, NULL );
 	assert( com_physicsThread );
 }
@@ -50,6 +57,8 @@ void Test_StopOnBadDelta( void ) {
 		Sys_SleepUs( 100 );
 	}
 	assert( workerError.code == ERR_DROP && strstr( workerError.message, "invalid playerState field count" ) );
+	assert( simStats.sends > 1 && !simStats.sendErrors && simStats.txGap.peak > 0 );
+	assert( simStats.rxGap.count > 1 && simStats.rxGap.peak > 0 && simStats.missing == 1 );
 	com_shuttingDown = qtrue;
 	Com_UnlockEngine();
 	Sys_WaitThread( com_physicsThread );

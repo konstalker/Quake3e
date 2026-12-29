@@ -1,6 +1,6 @@
 /* Linux, after the default `make` (SDL2, dynamic renderer), with CL_ClearState calling CL_ResetSnapshotHistory:
  * find build/release-linux-x86_64/client -name '*.o' ! -name common.o ! -name cl_cgame.o ! -name net_ip.o > build/test-objects.txt
- * cc -O2 -fno-strict-aliasing -DUSE_CURL -DUSE_CURL_DLOPEN -DUSE_RENDERER_DLOPEN -DUSE_VULKAN_API -DUSE_OPENGL_API tools/backend_network_test.c tools/backend_worker_test.c @build/test-objects.txt -Wl,--wrap=main,--wrap=VM_Call,--wrap=Con_DrawConsole,--wrap=MSG_ReadEntitynum -lSDL2 -ldl -lm -pthread -o build/backend-network && build/backend-network
+ * cc -O2 -fno-strict-aliasing -DUSE_CURL -DUSE_CURL_DLOPEN -DUSE_RENDERER_DLOPEN -DUSE_VULKAN_API -DUSE_OPENGL_API tools/backend_network_test.c tools/backend_worker_test.c @build/test-objects.txt -Wl,--wrap=main,--wrap=VM_Call,--wrap=Con_DrawConsole,--wrap=MSG_ReadEntitynum,--wrap=GLimp_SetCurrent -lSDL2 -ldl -lm -pthread -o build/backend-network && build/backend-network
  */
 #include "../code/qcommon/net_ip.c"
 #include "../code/client/cl_cgame.c"
@@ -43,6 +43,7 @@ static int HoldEngine( void *unused ) {
 
 void Test_InitCommon( void );
 void Test_GamePacing( int displayFPS, int expectedTickFPS, qboolean backendNetwork );
+void Test_PaceRemote( void );
 void Test_StartWorker( void );
 void Test_StopOnBadDelta( void );
 static struct sockaddr_in client;
@@ -114,6 +115,171 @@ static void TestCommandCadence( void ) {
 	CL_ClearState();
 }
 
+// A connection starts with 600 ms of queued snapshots. Once the queue
+// drains, the server has neither restarted nor advanced any faster. Only
+// the observed receive offset has jumped. No local poll was missed.
+static void TestQueueDrain( void ) {
+	byte data[MAX_MSGLEN_BUF];
+	int t, largest = 0, previous = 5000, packets = 0;
+	Cvar_Set( "pmove_FPS", "250" );
+	cl.snap.valid = qtrue;
+	for ( t = 0; t <= 1600; t += 2 ) {
+		if ( t % 40 == 0 ) {
+			int elapsed = t + (t > 400 ? 600 : 0);
+			cl.snap.messageNum = 1 + elapsed / 40;
+			cl.snap.serverTime = 5000 + elapsed;
+			cl.snap.receivedTime = 1000 + t;
+			cl.snap.ps.commandTime = previous - 16;
+		}
+		CL_SendCmdAt( 1000 + t );
+		if ( recv( server, data, MAX_MSGLEN, MSG_DONTWAIT ) > 0 )
+			packets++;
+		if ( t && t % 4 == 0 ) {
+			usercmd_t cmd;
+			assert( CL_GetUserCmd( t / 4, &cmd ) );
+			largest = MAX( largest, cmd.serverTime - previous );
+			previous = cmd.serverTime;
+		}
+	}
+	printf( "600 ms RX queue drain: %d commands, %d packets, largest movement step %d ms\n",
+		cl.cmdNumber, packets, largest );
+	assert( cl.cmdNumber == 400 && packets == 200 && largest == 4 && previous == 6600 );
+	CL_ClearState();
+}
+
+static void TestRemoteClockBoundaries( void ) {
+	byte data[MAX_MSGLEN_BUF];
+	Cvar_Set( "pmove_FPS", "250" );
+	cl.snap.valid = qtrue;
+	cl.snap.serverTime = 5000;
+	cl.snap.receivedTime = 1000;
+	cl.snap.snapFlags = SNAPFLAG_NOT_ACTIVE;
+	CL_SendCmdAt( 1000 );
+	CL_SendCmdAt( 1004 );
+	assert( cl.cmdTiming.lastStamp == 5004 );
+	cl.snap.messageNum++;
+	cl.snap.snapFlags = 0;
+	cl.snap.serverTime = 5600;
+	cl.snap.receivedTime = 1008;
+	CL_SendCmdAt( 1008 );
+	assert( cl.cmdTiming.lastStamp == 5600 );
+	// Never use a followed player's command clock, even across a burst.
+	cl.snap.messageNum++;
+	cl.snap.ps.commandTime = cl.snap.serverTime = 6000;
+	cl.snap.receivedTime = 1012;
+	cl.snap.ps.pm_flags = PMF_FOLLOW;
+	CL_SendCmdAt( 1012 );
+	assert( cl.cmdTiming.lastStamp == 5604 );
+	cl.snap.messageNum++;
+	cl.snap.ps.pm_flags = 0;
+	cl.snap.ps.clientNum = clc.clientNum + 1;
+	CL_SendCmdAt( 1016 );
+	assert( cl.cmdTiming.lastStamp == 5608 );
+	cl.snap.messageNum++;
+	cl.snap.ps.clientNum = clc.clientNum;
+	cl.snap.receivedTime = 1018;
+	CL_SendCmdAt( 1018 ); // no movement window due yet
+	CL_SendCmdAt( 1020 );
+	assert( cl.cmdTiming.lastStamp == 6002 );
+	// The worker, not just RX, missed a second. Only the newest 200 ms
+	// of local input should be emitted; the server advanced by 400 ms.
+	cl.snap.messageNum++;
+	cl.snap.serverTime = 6402;
+	cl.snap.receivedTime = 2020;
+	CL_SendCmdAt( 2020 );
+	assert( cl.cmdNumber == 55 && cl.cmdTiming.lastStamp == 6402 );
+	assert( cl.cmds[6].serverTime == 6206 );
+	cl.snap.messageNum++;
+	cl.snap.snapFlags = SNAPFLAG_SERVERCOUNT;
+	cl.snap.serverTime = cl.snap.ps.commandTime = 0;
+	cl.snap.receivedTime = 2024;
+	CL_SendCmdAt( 2024 );
+	assert( !cl.cmdTiming.lastStamp );
+	CL_SendCmdAt( 2028 );
+	assert( cl.cmdTiming.lastStamp == 4 );
+	while ( recv( server, data, MAX_MSGLEN, MSG_DONTWAIT ) > 0 ) {}
+	CL_ClearState();
+	puts( "PASS: active transition, spectator, authoritative command time, local stall and map restart" );
+}
+
+// A changing ping median is not a change of map or a clock reset. Feed
+// one sample per snapshot and measure time as seen by a 500 Hz cgame.
+static void TestAutoNudge( void ) {
+	static cvar_t enabled = { .value = 1.0f };
+	int t, last = 0, smallest = 1000, largest = 0, lag = 0;
+	cl_autoNudge = &enabled;
+	cl.snap.valid = qtrue;
+	for ( t = 0; t <= 10000; t += 2 ) {
+		com_frameTime = 1000 + t;
+		if ( t % 50 == 0 ) {
+			cl.snap.messageNum++;
+			cl.snap.serverTime = 5000 + t;
+			cl.snap.ping = t >= 3000 && t < 6000 ? 100 : 20;
+			cl.snapshots[cl.snap.messageNum & PACKET_MASK] = cl.snap;
+			CL_ObserveSnapshotTime( &cl.snapshotClock, com_frameTime, cl.snap.serverTime, 0 );
+			cl.newSnapshots = qtrue;
+		}
+		CL_SetCGameTime();
+		if ( t >= 3000 ) {
+			int step = cl.serverTime - last;
+			smallest = MIN( smallest, step );
+			largest = MAX( largest, step );
+		}
+		last = cl.serverTime;
+		lag = last - CL_SampleSnapshotTime( &cl.snapshotClock, com_frameTime );
+		if ( t == 5900 || t == 10000 )
+			assert( lag == cl.snap.ping );
+	}
+	printf( "Auto-nudge, 20/100/20 ms ping: VM step %d..%d ms\n", smallest, largest );
+	cl_autoNudge = &off;
+	CL_ClearState();
+	assert( smallest >= 1 && largest <= 3 );
+}
+
+// Drop the first datagram after a delayed poll. At 250 Hz, 200 ms of
+// windows need more than one packet even before adding cl_packetdup.
+static void TestCatchupLoss( void ) {
+	byte data[MAX_MSGLEN_BUF];
+	int i, n, packets = 0, missing = 0;
+	qboolean seen[51] = {0};
+	Cvar_Set( "pmove_FPS", "250" );
+	cl.snap.valid = qtrue;
+	cl.snap.serverTime = 5000;
+	cl.snap.receivedTime = 1000;
+	CL_SendCmdAt( 1000 );
+	CL_SendCmdAt( 1200 );
+	assert( cl.cmdNumber == 50 );
+	while ( (n = recv( server, data, MAX_MSGLEN, MSG_DONTWAIT )) > 0 ) {
+		usercmd_t prev = {0}, cmd;
+		msg_t msg;
+		int count;
+		if ( !packets++ )
+			continue;
+		MSG_Init( &msg, data, MAX_MSGLEN );
+		msg.cursize = n;
+		msg.readcount = 10;
+		msg.bit = 80;
+		for ( i = 0; i < 3; i++ )
+			assert( MSG_ReadLong( &msg ) == 0 );
+		assert( MSG_ReadByte( &msg ) == clc_move );
+		count = MSG_ReadByte( &msg );
+		assert( count > 0 && count <= MAX_PACKET_USERCMDS );
+		for ( i = 0; i < count; i++ ) {
+			MSG_ReadDeltaUsercmdKey( &msg, 0, &prev, &cmd );
+			assert( cmd.serverTime > 5000 && cmd.serverTime <= 5200 && cmd.serverTime % 4 == 0 );
+			seen[(cmd.serverTime - 5000) / 4] = qtrue;
+			prev = cmd;
+		}
+		assert( MSG_ReadByte( &msg ) == clc_EOF );
+	}
+	for ( i = 1; i <= 50; i++ )
+		missing += !seen[i];
+	printf( "200 ms catch-up, first packet lost: %d packets, %d/50 commands missing\n", packets, missing );
+	assert( !missing && packets <= 4 );
+	Cvar_Set( "pmove_FPS", "125" );
+	CL_ClearState();
+}
+
 static void WriteSnapshot( msg_t *msg, int sequence, int delta, int firstModel, int count, qboolean badDelta ) {
 	playerState_t ps = {0};
 	entityState_t baseline = {0}, ent = {0};
@@ -146,6 +312,47 @@ static void ParseOnMain( int sequence, int delta, int firstModel, int count ) {
 	MSG_BeginReading( &msg );
 	clc.serverMessageSequence = sequence;
 	assert( CL_ParseServerMessage( &msg, qfalse ) == CL_PARSE_DONE );
+}
+
+// Test the real packet writer and decoder with an ACK older than the
+// protocol's 32-packet delta window, without sleeping or losing packets.
+static void TestPingHistory( void ) {
+	byte data[MAX_MSGLEN_BUF] = {0};
+	playerState_t ps = {0};
+	msg_t msg;
+	int t, sent = 0;
+	Cvar_Set( "pmove_FPS", "125" );
+	cl.snap.valid = qtrue;
+	cl.snap.serverTime = 5000;
+	cl.snap.receivedTime = 1000;
+	CL_SendCmdAt( 1000 );
+	for ( t = 8; t <= 9600; t += 8 ) {
+		CL_SendCmdAt( 1000 + t );
+		assert( recv( server, data, MAX_MSGLEN, MSG_DONTWAIT ) > 0 );
+		if ( t == 9600 - 320 ) {
+			int slot = (clc.netchan.outgoingSequence - 1) % ARRAY_LEN( cl.outPackets );
+			sent = cl.outPackets[slot].p_realtime;
+			ps.commandTime = 5000 + t;
+		}
+	}
+	MSG_Init( &msg, data, MAX_MSGLEN );
+	MSG_WriteLong( &msg, 0 );
+	MSG_WriteByte( &msg, svc_snapshot );
+	MSG_WriteLong( &msg, 5000 + 9600 );
+	MSG_WriteByte( &msg, 0 ); // no delta
+	MSG_WriteByte( &msg, 0 ); // flags
+	MSG_WriteByte( &msg, 0 ); // areamask length
+	MSG_WriteDeltaPlayerstate( &msg, NULL, &ps );
+	MSG_WriteBits( &msg, MAX_GENTITIES - 1, GENTITYNUM_BITS );
+	MSG_WriteByte( &msg, svc_EOF );
+	MSG_BeginReading( &msg );
+	msg.receivedTime = sent + 320;
+	clc.serverMessageSequence = 1;
+	assert( CL_ParseServerMessage( &msg, qfalse ) == CL_PARSE_DONE );
+	printf( "320 ms ACK at 125 pps, no loss: snapshot ping %d ms\n", cl.snap.ping );
+	assert( cl.snap.ps.commandTime == ps.commandTime && cl.snap.ping == 320 );
+	CL_ClearState();
+	clc.serverMessageSequence = 0;
 }
 
 static void TestDemoHistory( void ) {
@@ -222,10 +429,35 @@ static void AwaitAck( int sequence ) {
 	}
 }
 
-static int drawEyes;
+static int drawEyes, flowTicks;
+static qboolean testingFlow;
+static atomic_int presented;
+static int64_t presentTimes[64];
 
 // A non-null native entry point makes VMA use the actual pointer in the trap.
 static intptr_t QDECL NativeCgame( int call, int arg0, int arg1, int arg2 ) { abort(); }
+
+static void TestPmoveRules( void ) {
+	vmCvar_t fixed, msec;
+	intptr_t regFixed[] = { CG_CVAR_REGISTER, (intptr_t)&fixed, (intptr_t)"pmove_fixed", (intptr_t)"0", 0 };
+	intptr_t regMsec[] = { CG_CVAR_REGISTER, (intptr_t)&msec, (intptr_t)"pmove_msec", (intptr_t)"8", 0 };
+	intptr_t updateFixed[] = { CG_CVAR_UPDATE, (intptr_t)&fixed };
+	intptr_t updateMsec[] = { CG_CVAR_UPDATE, (intptr_t)&msec };
+	// Use the playback path to avoid touching the filesystem in this fixture.
+	clc.demoplaying = qtrue;
+	strcpy( cl.gameState.stringData, "\\pmove_fixed\\1\\pmove_msec\\10\\pmove_FPS\\50\\cl_cmdFPS\\50" );
+	CL_SystemInfoChanged( qfalse );
+	CL_DispatchCgameCall( regFixed );
+	CL_DispatchCgameCall( regMsec );
+	assert( fixed.integer == 1 && msec.integer == 10 && CL_CmdFPS() == 500 );
+	strcpy( cl.gameState.stringData, "\\pmove_msec\\0" );
+	CL_SystemInfoChanged( qfalse );
+	CL_DispatchCgameCall( updateFixed );
+	CL_DispatchCgameCall( updateMsec );
+	assert( !fixed.integer && msec.integer == 8 );
+	CL_ClearState();
+	clc.demoplaying = qfalse;
+}
 
 static qboolean SnapshotTrap( int number, snapshot_t *snap ) {
 	intptr_t args[] = { CG_GETSNAPSHOT, number, (intptr_t)snap };
@@ -244,6 +476,17 @@ intptr_t QDECL __wrap_VM_Call( vm_t *vm, int nargs, int call, ... ) {
 	if ( vm == uivm )
 		return 0;
 	assert( call == CG_DRAW_ACTIVE_FRAME && cl.draw.active );
+	if ( testingFlow ) {
+		refdef_t view = {0};
+		intptr_t args[] = { CG_R_RENDERSCENE, (intptr_t)&view };
+		CL_GetCurrentSnapshotNumber( &number, &time );
+		assert( SnapshotTrap( number, &snap ) && snap.serverTime == time );
+		assert( CL_GetUserCmd( CL_GetCurrentCmdNumber(), &cmd ) );
+		view.time = cl.serverTime;
+		CL_DispatchCgameCall( args );
+		flowTicks++;
+		return 0;
+	}
 	if ( ++drawEyes == 1 ) {
 		head = CL_GetCurrentCmdNumber();
 		CL_GetCurrentSnapshotNumber( &number, &time );
@@ -279,7 +522,151 @@ intptr_t QDECL __wrap_VM_Call( vm_t *vm, int nargs, int call, ... ) {
 
 void __wrap_Con_DrawConsole( void ) {}
 static void Begin( stereoFrame_t eye ) {}
-static void End( int *front, int *back ) {}
+static atomic_int waitForAck;
+qboolean __wrap_GLimp_SetCurrent( qboolean bind ) { return qtrue; }
+static qboolean NoPendingCapture( void ) { return qfalse; }
+static void End( int *front, int *back ) {
+	if ( CL_OnRenderThread() ) {
+		struct pollfd fd = { server, POLLIN, 0 };
+		int packets = 0;
+		int64_t start, last, now, peak = 0;
+		atomic_store( &waitForAck, 1 );
+		AwaitAck( 1 );
+		// Simulate a driver stall and simultaneous RX outage. Measure at
+		// the peer, not from the scheduler's requested wake deadlines.
+		start = last = now = Sys_Microseconds();
+		while ( now - start < 250000 ) {
+			int remaining = (int)(250000 - (now - start));
+			int ready = poll( &fd, 1, (remaining + 999) / 1000 );
+			assert( ready >= 0 );
+			now = Sys_Microseconds();
+			peak = MAX( peak, now - last );
+			if ( !ready || now - start >= 250000 )
+				break;
+			AwaitAck( 1 );
+			last = now;
+			packets++;
+		}
+		printf( "250 ms blocked present with no new snapshots: %d UDP packets, longest peer gap %.2f ms\n",
+			packets, peak / 1000.0 );
+		// Expect ~31 packets at 125 pps. Allow host scheduling noise but
+		// reject a burst of catch-up packets after a substantial pause.
+		assert( packets >= 22 && packets <= 34 && peak < 50000 );
+		atomic_store( &waitForAck, 2 );
+	}
+}
+static qhandle_t RegisterModel( const char *name ) {
+	assert( !CL_OnRenderThread() && !strcmp( name, "late.md3" ) );
+	return 42;
+}
+
+// A real resource miss must wait for EndFrame. EndFrame cannot return
+// until the network worker takes the engine lock and acknowledges packet 1.
+static void TestRendererBarrier( void ) {
+	int64_t deadline = Sys_Microseconds() + 1000000;
+
+	re.HasPendingCapture = NoPendingCapture;
+	re.RegisterModel = RegisterModel;
+	CL_InitRenderQueue();
+	Com_LockEngine();
+	CL_BeginRenderTick();
+	Com_UnlockEngine();
+	re.BeginFrame( STEREO_CENTER );
+	re.EndFrame( NULL, NULL );
+	while ( !atomic_load( &waitForAck ) ) {
+		assert( Sys_Microseconds() < deadline );
+		Sys_SleepUs( 50 );
+	}
+	Com_LockEngine();
+	cl.draw.active = qtrue;
+	Cvar_Get( "r_fbo", "0", CVAR_LATCH );
+	Cvar_Set2( "r_fbo", "1", qfalse );
+	assert( CL_RenderWorkerActive() && !Cvar_VariableIntegerValue( "r_fbo" ) );
+	Send( 1, svc_snapshot );
+	assert( re.RegisterModel( "late.md3" ) == 42 );
+	assert( atomic_load( &waitForAck ) == 2 && cl.snap.messageNum == 1 );
+	cl.draw.active = qfalse;
+	CL_ShutdownRenderQueue();
+	re.BeginFrame = Begin;
+	re.EndFrame = End;
+	re.RegisterModel = RegisterModel;
+	Com_UnlockEngine();
+	puts( "PASS: UDP acknowledged while main joined a blocked renderer for a resource miss" );
+}
+
+static void FlowScene( const refdef_t *view ) {
+	static int last;
+	assert( CL_OnRenderThread() && view->time > last );
+	last = view->time;
+}
+
+static void FlowEnd( int *front, int *back ) {
+	int i = atomic_load( &presented );
+	assert( CL_OnRenderThread() && i < ARRAY_LEN( presentTimes ) );
+	presentTimes[i] = Sys_Microseconds();
+	atomic_store( &presented, i + 1 );
+}
+
+// Reverse the dependency: only the peer goes silent. Drive the main pacer,
+// pinned VM traps and display worker both with and without new snapshots.
+static int TestSnapshotFlow( void ) {
+	refexport_t saved = re;
+	byte data[MAX_MSGLEN_BUF];
+	int phase, sequence = 1;
+	Com_LockEngine();
+	cls.glconfig.stereoEnabled = qfalse;
+	testingFlow = qtrue;
+	re.RenderScene = FlowScene;
+	re.EndFrame = FlowEnd;
+	CL_InitRenderQueue();
+	Com_UnlockEngine();
+	while ( recv( server, data, MAX_MSGLEN, MSG_DONTWAIT ) > 0 ) {}
+	for ( phase = 0; phase < 2; phase++ ) {
+		int packets = 0, first = atomic_load( &presented ), frames, i, commands;
+		int64_t start = Sys_Microseconds(), elapsed = 0, peak = 0;
+		int64_t last = first ? presentTimes[first - 1] : start;
+		Com_LockEngine();
+		commands = cl.cmdNumber;
+		Com_UnlockEngine();
+		flowTicks = 0;
+		while ( elapsed < 250000 ) {
+			if ( !phase && sequence <= 10 && elapsed >= (sequence - 1) * 25000 )
+				Send( ++sequence, svc_snapshot );
+			Test_PaceRemote();
+			Com_LockEngine();
+			assert( CL_RunNetworkEvents( qtrue ) );
+			CL_SetCGameTime();
+			cls.framecount++;
+			Com_UnlockEngine();
+			SCR_UpdateScreen();
+			while ( recv( server, data, MAX_MSGLEN, MSG_DONTWAIT ) > 0 )
+				packets++;
+			elapsed = Sys_Microseconds() - start;
+		}
+		frames = atomic_load( &presented ) - first;
+		for ( i = first; i < first + frames; i++ ) {
+			peak = MAX( peak, presentTimes[i] - last );
+			last = presentTimes[i];
+		}
+		peak = MAX( peak, start + elapsed - last );
+		Com_LockEngine();
+		commands = cl.cmdNumber - commands;
+		assert( sequence == 11 && cl.snap.messageNum == sequence && !cl.draw.active );
+		Com_UnlockEngine();
+		printf( "%.1f ms at %d snapshots/s: VM %d, movement %d, display %d, longest frame %.2f ms, UDP TX %d\n",
+			elapsed / 1000.0, phase ? 0 : 40, flowTicks, commands, frames, peak / 1000.0, packets );
+		assert( flowTicks >= 95 && flowTicks <= 130 && commands >= 55 && commands <= 67 );
+		assert( frames >= 11 && frames <= 17 && peak < 50000 && packets >= 22 && packets <= 34 );
+	}
+	Com_LockEngine();
+	CL_ShutdownRenderQueue();
+	re = saved;
+	testingFlow = qfalse;
+	cls.glconfig.stereoEnabled = qtrue;
+	cls.framecount++;
+	Com_UnlockEngine();
+	return sequence;
+}
 
 int __wrap_main( void ) {
 	struct sockaddr_in source = {0};
@@ -317,11 +704,20 @@ int __wrap_main( void ) {
 	Test_GamePacing( 125, 125, qtrue );
 	clc.demoplaying = qfalse;
 	puts( "PASS: live game pacing is independent of 60/125 FPS display caps; demo pacing preserved" );
+	TestPmoveRules();
 	TestCommandCadence();
+	TestQueueDrain();
+	TestRemoteClockBoundaries();
+	TestAutoNudge();
+	TestCatchupLoss();
+	TestPingHistory();
 	TestDemoHistory();
 	Netchan_Setup( NS_CLIENT, &clc.netchan, &remote, 1234, 0, qfalse );
+	Cvar_Set( "pmove_FPS", "250" );
+	Test_GamePacing( 60, CL_CmdFPS(), qtrue );
 	Test_StartWorker();
-	for ( i = 1; i <= DRAW_PACKET; i++ ) {
+	TestRendererBarrier();
+	for ( i = TestSnapshotFlow() + 1; i <= DRAW_PACKET; i++ ) {
 		Send( i, svc_snapshot );
 		AwaitAck( i );
 	}
@@ -361,6 +757,7 @@ int __wrap_main( void ) {
 	Netchan_Setup( NS_CLIENT, &clc.netchan, &remote, 1234, 0, qfalse );
 	for ( i = RECONNECT_PACKET - PACKET_BACKUP + 1; i <= RECONNECT_PACKET; i++ )
 		ParseOnMain( i, 0, 77, 2 );
+	clc.netchan.incomingSequence = RECONNECT_PACKET;
 	assert( CL_RunNetworkEvents( qtrue ) );
 	cl.workerBaselinesValid = qtrue;
 	delay.integer = 1;
@@ -369,7 +766,8 @@ int __wrap_main( void ) {
 	atomic_store( &gate, DECODE_RESUME );
 	Send( RECONNECT_PACKET + 1, svc_snapshot );
 	AwaitAck( RECONNECT_PACKET + 1 );
-	SendMessage( RECONNECT_PACKET + 2, svc_snapshot, qtrue );
+	// Leave one sequence gap for the worker statistics before the bad delta.
+	SendMessage( RECONNECT_PACKET + 3, svc_snapshot, qtrue );
 	Test_StopOnBadDelta();
 	assert( cls.state == CA_ACTIVE && cgvm == &game );
 	assert( cl.snap.messageNum == RECONNECT_PACKET + 1 && cl.parseEntitiesNum == 2 * (PACKET_BACKUP + 1) );

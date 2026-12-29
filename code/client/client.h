@@ -88,12 +88,18 @@ typedef struct {
 	int		p_cmdNumber;		// cl.cmdNumber when packet was sent
 	int		p_serverTime;		// usercmd->serverTime when packet was sent
 	int		p_realtime;			// Sys_Milliseconds() when packet was sent (wall clock, for ping)
+	qboolean	p_hasCmd;			// no movement ACK for an empty or handshake-only slot
 } outPacket_t;
 
 // Engine-private history: keep a full second even at 1000 command FPS. The
 // cgame's CMD_BACKUP and the packet format are independent of this ring.
 #define CL_CMD_BACKUP		1024
 #define CL_CMD_MASK			(CL_CMD_BACKUP - 1)
+
+// A client can send up to one packet per command. The server's 32-frame
+// delta window would leave just 256 ms of ping history at 125 packets/s.
+#define CL_OUTPACKET_BACKUP	CL_CMD_BACKUP
+#define CL_OUTPACKET_MASK	(CL_OUTPACKET_BACKUP - 1)
 
 // Acknowledging a command no longer means cgame has had a chance to read it.
 // Keep extra client-side history without changing the protocol's send window.
@@ -164,6 +170,11 @@ typedef struct {
 									// causing immediate disconnects on continue
 	clSnapshot_t	snap;			// latest received from server
 	clSnapshotClock_t snapshotClock;
+	struct {
+		qboolean valid;
+		int messageNum, receivedTime;
+		int startUs, targetUs;
+	} autoNudge;
 
 	qboolean	workerBaselinesValid;	// cleared with this gamestate, set only by the decoder
 
@@ -177,6 +188,7 @@ typedef struct {
 	qboolean	newSnapshots;		// set on parse of any valid packet
 
 	gameState_t	gameState;			// configstrings
+	int			pmoveFixed, pmoveMsec; // server prediction rules, not local scheduler rates
 	char		mapname[MAX_QPATH];	// extracted from CS_SERVERINFO
 
 	int			parseEntitiesNum;	// total entities in published snapshots (unmasked)
@@ -191,7 +203,6 @@ typedef struct {
 
 	int			cmdNumber;			// last generated usercmd, not the next slot
 
-	outPacket_t	outPackets[PACKET_BACKUP];	// information about each packet we have sent out
 
 	// the client maintains its own idea of view angles, which are
 	// sent to the server each frame.  It is cleared to 0 upon entering each level.
@@ -206,6 +217,7 @@ typedef struct {
 	clKeys_t	keys;
 	clMouse_t	mouse;
 	usercmd_t	cmds[CL_CMD_BACKUP];
+	outPacket_t	outPackets[CL_OUTPACKET_BACKUP];
 	const clSnapshotPayload_t *snapshotHistory[PACKET_BACKUP];
 	clSnapshot_t	snapshots[PACKET_BACKUP];	// ping and demo writer metadata, not delta bases
 
@@ -715,6 +727,7 @@ void	CL_LoadJPG( const char *filename, unsigned char **pic, int *width, int *hei
 void CL_InitRenderQueue( void );
 void CL_ShutdownRenderQueue( void );
 void CL_BeginRenderTick( void );
+qboolean CL_RecordingDraws( void );
 qboolean CL_RenderMinimized( void );
 int CL_RenderMilliseconds( void );
 void CL_RenderPresentMode( const char *value );

@@ -1291,25 +1291,24 @@ static void RoQ_init( void )
 *
 ******************************************************************************/
 
+static void CIN_ReleaseHandle( void ) {
+	cin_cache *entry = &cinTable[currentHandle];
+	// The file and slot are owned before the first frame is decoded. A
+	// stale name would keep CIN_HasVideos true and disable threaded drawing.
+	if ( entry->iFile != FS_INVALID_HANDLE )
+		FS_FCloseFile( entry->iFile );
+	Com_Memset( entry, 0, sizeof( *entry ) );
+	entry->iFile = FS_INVALID_HANDLE;
+	currentHandle = -1;
+}
+
 static void RoQShutdown( void ) {
 	const char *s;
-
-	if (!cinTable[currentHandle].buf) {
-		return;
-	}
-
-	if ( cinTable[currentHandle].status == FMV_IDLE ) {
-		return;
-	}
+	qboolean alterGameState = cinTable[currentHandle].alterGameState;
 	Com_DPrintf("finished cinematic\n");
-	cinTable[currentHandle].status = FMV_IDLE;
+	CIN_ReleaseHandle();
 
-	if ( cinTable[currentHandle].iFile != FS_INVALID_HANDLE ) {
-		FS_FCloseFile( cinTable[currentHandle].iFile );
-		cinTable[currentHandle].iFile = FS_INVALID_HANDLE;
-	}
-
-	if (cinTable[currentHandle].alterGameState) {
+	if (alterGameState) {
 		cls.state = CA_DISCONNECTED;
 		// we can't just do a vstr nextmap, because
 		// if we are aborting the intro cinematic with
@@ -1322,8 +1321,6 @@ static void RoQShutdown( void ) {
 		}
 		CL_handle = -1;
 	}
-	cinTable[currentHandle].fileName[0] = '\0';
-	currentHandle = -1;
 }
 
 /*
@@ -1333,14 +1330,11 @@ CIN_StopCinematic
 */
 e_status CIN_StopCinematic( int handle ) {
 	
-	if (handle < 0 || handle>= MAX_VIDEO_HANDLES || cinTable[handle].status == FMV_EOF) return FMV_EOF;
+	if ( handle < 0 || handle >= MAX_VIDEO_HANDLES || !cinTable[handle].fileName[0] )
+		return FMV_EOF;
 	currentHandle = handle;
 
 	Com_DPrintf("trFMV::stop(), closing %s\n", cinTable[currentHandle].fileName);
-
-	if (!cinTable[currentHandle].buf) {
-		return FMV_EOF;
-	}
 
 	if (cinTable[currentHandle].alterGameState) {
 		if ( cls.state != CA_CINEMATIC ) {
@@ -1371,7 +1365,8 @@ e_status CIN_RunCinematic( int handle )
 	if ( CL_OnRenderThread() )
 		return FMV_EOF;
 
-	if (handle < 0 || handle>= MAX_VIDEO_HANDLES || cinTable[handle].status == FMV_EOF) return FMV_EOF;
+	if ( handle < 0 || handle >= MAX_VIDEO_HANDLES || !cinTable[handle].fileName[0] || cinTable[handle].status == FMV_EOF )
+		return FMV_EOF;
 
 	if (cin.currentHandle != handle) {
 		currentHandle = handle;
@@ -1474,11 +1469,7 @@ int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBi
 
 	if (cinTable[currentHandle].ROQSize<=0) {
 		Com_DPrintf("play(%s), ROQSize<=0\n", arg);
-		cinTable[currentHandle].fileName[0] = '\0';
-		if ( cinTable[currentHandle].iFile != FS_INVALID_HANDLE ) {
-			FS_FCloseFile( cinTable[currentHandle].iFile );
-			cinTable[currentHandle].iFile = FS_INVALID_HANDLE;
-		}
+		CIN_ReleaseHandle();
 		return -1;
 	}
 
@@ -1529,7 +1520,7 @@ int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBi
 	}
 	Com_DPrintf("trFMV::play(), invalid RoQ ID\n");
 
-	RoQShutdown();
+	CIN_ReleaseHandle();
 	return -1;
 }
 
@@ -1689,7 +1680,7 @@ void CL_PlayCinematic_f( void ) {
 	if (CL_handle >= 0) {
 		do {
 			SCR_RunCinematic();
-		} while (cinTable[currentHandle].buf == NULL && cinTable[currentHandle].status == FMV_PLAY); // wait for first frame (load codebook and sound)
+		} while ( CL_handle >= 0 && !cinTable[CL_handle].buf && cinTable[CL_handle].status == FMV_PLAY );
 	}
 }
 

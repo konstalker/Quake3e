@@ -1,6 +1,6 @@
 // Linux, after the default release build (SDL2, dynamic renderer):
 // find build/release-linux-x86_64/client -name '*.o' > build/render-worker-objects.txt
-// cc -std=gnu11 -O2 -fno-strict-aliasing -DUSE_CURL -DUSE_CURL_DLOPEN -DUSE_RENDERER_DLOPEN -DUSE_VULKAN_API -DUSE_OPENGL_API tools/render_worker_test.c @build/render-worker-objects.txt -Wl,--wrap=main,--wrap=GLimp_SetCurrent,--wrap=Sys_WaitThread,--wrap=Com_Error -lSDL2 -ldl -lm -pthread -o build/render-worker && build/render-worker
+// cc -std=gnu11 -O2 -fno-strict-aliasing -DUSE_CURL -DUSE_CURL_DLOPEN -DUSE_RENDERER_DLOPEN -DUSE_VULKAN_API -DUSE_OPENGL_API tools/render_worker_test.c @build/render-worker-objects.txt -Wl,--wrap=main,--wrap=GLimp_SetCurrent,--wrap=Sys_WaitThread,--wrap=Com_Error,--wrap=FS_FOpenFileRead,--wrap=FS_Read,--wrap=FS_FCloseFile -lSDL2 -ldl -lm -pthread -o build/render-worker && build/render-worker
 #undef NDEBUG
 #include "../code/client/client.h"
 #include <assert.h>
@@ -272,6 +272,39 @@ static void Stop( int count, int last ) {
 	assert( frameCount == count && atomic_load( &presented ) == last );
 }
 
+static int openVideos;
+static qboolean validHeader;
+int __wrap_FS_FOpenFileRead( const char *path, fileHandle_t *file, qboolean unique ) {
+	assert( !strcmp( path, "video/test.roq" ) && !openVideos );
+	*file = ++openVideos;
+	return 16;
+}
+int __wrap_FS_Read( void *buf, int size, fileHandle_t file ) {
+	static const byte header[16] = { 0x84, 0x10, 0, 0, 0, 0, 30, 0, 1, 0x10, 8 };
+	assert( size == sizeof( header ) && file == 1 );
+	if ( validHeader )
+		memcpy( buf, header, size );
+	else
+		memset( buf, 0, size );
+	return size;
+}
+void __wrap_FS_FCloseFile( fileHandle_t file ) {
+	assert( file == 1 && openVideos == 1 );
+	openVideos--;
+}
+
+static void TestVideo( void ) {
+	int handle;
+	cl_inGameVideo = com_timescale;
+	assert( CIN_PlayCinematic( "test.roq", 0, 0, 64, 64, CIN_shader ) == -1 );
+	assert( !CIN_HasVideos() && !openVideos );
+	validHeader = qtrue;
+	handle = CIN_PlayCinematic( "test.roq", 0, 0, 64, 64, CIN_shader );
+	assert( handle >= 0 && CIN_HasVideos() && openVideos == 1 );
+	assert( CIN_StopCinematic( handle ) == FMV_EOF );
+	assert( !CIN_HasVideos() && !openVideos && CIN_RunCinematic( handle ) == FMV_EOF );
+}
+
 static void TestMailbox( void ) {
 	cvar_t gamma = { .name = "r_gamma" };
 	char target[] = "replace";
@@ -279,6 +312,7 @@ static void TestMailbox( void ) {
 	int i;
 	Tick( FRAME_HELD );
 	WaitFor( &blocked, FRAME_HELD );
+	assert( !re.RegisterModel( "" ) && !re.RegisterModel( NULL ) );
 	assert( re.RegisterModel( "models/known.md3" ) == 42 && atomic_load( &cachedLookups ) == 1 );
 	re.RemapShader( "stable", target, NULL );
 	assert( CL_QueueRenderGamma( &gamma, "1.5" ) );
@@ -363,9 +397,11 @@ static void TestDeferredError( void ) {
 }
 
 int __wrap_main( void ) {
+	static cvar_t cap = { .string = "1", .integer = 1, .value = 1 };
 	alarm( 15 ); // also bound deadlocks inside a tick or a join
 	TestDeferredError();
 	InitClient();
+	TestVideo();
 	TestMailbox();
 	TestRestart();
 	TestAdmission();
@@ -374,6 +410,10 @@ int __wrap_main( void ) {
 	assert( atomic_load( &presented ) == FRAME_FALLBACK );
 	Stop( 5 + atomic_load( &admissionPresented ), FRAME_FALLBACK );
 	assert( failedBind );
-	puts( "PASS: render admission, ordered controls, registered lookup, mailbox, stereo, pacing, restart and deferred error" );
+	com_maxfps = &cap;
+	Tick( FRAME_FALLBACK );
+	Tick( FRAME_DISCARD );
+	assert( atomic_load( &presented ) == FRAME_FALLBACK );
+	puts( "PASS: video cleanup, render admission, ordered controls, registered lookup, mailbox, stereo, pacing, restart, capped fallback and deferred error" );
 	return 0;
 }

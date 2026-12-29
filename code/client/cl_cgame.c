@@ -327,8 +327,9 @@ rescan:
 		Com_Memset( &cl.mouse, 0, sizeof( cl.mouse ) );
 		CL_ResetInterpolation();
 		// Keep the cgame's sequence number, but never resend cleared slots.
-		for ( i = 0; i < PACKET_BACKUP; i++ ) {
+		for ( i = 0; i < CL_OUTPACKET_BACKUP; i++ ) {
 			cl.outPackets[i].p_cmdNumber = cl.cmdNumber;
+			cl.outPackets[i].p_hasCmd = qfalse;
 		}
 		cls.lastVidRestart = Sys_Milliseconds(); // hack for OSP mod
 		return qtrue;
@@ -492,9 +493,11 @@ static int CL_PmoveCvarHandle( const char *name ) {
 }
 
 static int CL_PmoveCvarValue( int handle ) {
-	// Shared movement commands already carry the desired steps. Do not let
-	// legacy Pmove round them again to a different millisecond grid.
-	return handle == CG_PMOVE_FIXED ? 0 : 8;
+	// Only the server can require additional rounding in its game VM.
+	// Otherwise prediction uses the unmodified local movement windows.
+	if ( handle == CG_PMOVE_FIXED )
+		return cl.pmoveFixed;
+	return cl.pmoveMsec > 0 ? cl.pmoveMsec : 8;
 }
 
 static void CL_UpdatePmoveCvar( vmCvar_t *cv, int handle ) {
@@ -955,10 +958,12 @@ static intptr_t CL_DispatchCgameCall( intptr_t *args ) {
 	case CG_R_RENDERSCENE:
 	case CG_R_SETCOLOR:
 	case CG_R_DRAWSTRETCHPIC:
-		// No graphics-only syscall needs to contend with the local server
-		// just to reach a discarded draw proxy.
 		if ( CL_RenderDrawSkipped() )
 			return 0;
+		// The builder is private to the game thread. A synchronous trap
+		// can end recording mid-frame, so check ownership on every call.
+		if ( CL_RecordingDraws() )
+			return CL_CgameSystemCalls( args );
 		break;
 	default:
 		break;
@@ -966,7 +971,6 @@ static intptr_t CL_DispatchCgameCall( intptr_t *args ) {
 
 	// Live engine state: cvars (including reads), FS/allocators, commands,
 	// bot/parser state, input, sound and the synchronous renderer fallback.
-	// CG_R_RENDERSCENE also reads live cvars during view interpolation.
 	Com_LockEngine();
 	result = CL_CgameSystemCalls( args );
 	Com_UnlockEngine();
@@ -1239,7 +1243,7 @@ static float CL_AvgPing( void ) {
 	float result;
 
 	for ( i = 0; i < PACKET_BACKUP; i++ ) {
-		if ( cl.snapshots[i].ping > 0 && cl.snapshots[i].ping < 999 ) {
+		if ( cl.snapshots[i].valid && cl.snapshots[i].ping > 0 && cl.snapshots[i].ping < 999 ) {
 			ping[count] = cl.snapshots[i].ping;
 			count++;
 		}
@@ -1285,6 +1289,32 @@ static int CL_TimeNudge( void ) {
 		return cl_timeNudge->integer;
 }
 
+
+// Like snapshot playback, steer by elapsed time, not the number of VM calls.
+// A falling median must not freeze the view until the new offset catches up.
+static int CL_SampleAutoNudgeUs( int localTime ) {
+	int elapsed = (int)((unsigned)localTime - cl.autoNudge.receivedTime);
+	int limit = MAX( 0, MIN( elapsed, 10000 ) ) * 100; // 1 ms per 10 ms
+	int change = cl.autoNudge.targetUs - cl.autoNudge.startUs;
+	return cl.autoNudge.startUs + MAX( -limit, MIN( change, limit ) );
+}
+
+static int CL_RemoteTimeNudgeUs( void ) {
+	if ( !cl_autoNudge->value ) {
+		cl.autoNudge.valid = qfalse;
+		return cl_timeNudge->integer * 1000;
+	}
+	if ( !cl.autoNudge.valid || cl.autoNudge.messageNum != cl.snap.messageNum ) {
+		int target = CL_TimeNudge() * 1000;
+		int received = cl.snapshotClock.receivedTime;
+		cl.autoNudge.startUs = cl.autoNudge.valid ? CL_SampleAutoNudgeUs( received ) : target;
+		cl.autoNudge.targetUs = target;
+		cl.autoNudge.receivedTime = received;
+		cl.autoNudge.messageNum = cl.snap.messageNum;
+		cl.autoNudge.valid = qtrue;
+	}
+	return CL_SampleAutoNudgeUs( com_frameTime );
+}
 
 /*
 ==================
@@ -1337,9 +1367,9 @@ void CL_SetCGameTime( void ) {
 	// Use the same monotonic epoch as the UDP stamp, even on sub-ms frames.
 	if ( cl.snapshotClock.valid && !clc.demoplaying && !com_sv_running->integer &&
 		com_timescale->value == 1.0f && !Cvar_VariableIntegerValue( "fixedtime" ) && !CL_VideoRecording() ) {
-		int time = CL_SampleSnapshotTime( &cl.snapshotClock, com_frameTime );
-		cl.serverTimeDelta = (int)((unsigned)time - cls.realtime);
-		time = (int)((unsigned)time - CL_TimeNudge());
+		int64_t playbackUs = CL_SnapshotPlaybackUs( &cl.snapshotClock, com_frameTime );
+		int time = (int)(unsigned)((playbackUs - CL_RemoteTimeNudgeUs()) / 1000);
+		cl.serverTimeDelta = (int)((unsigned)(playbackUs / 1000) - cls.realtime);
 		if ( (int)((unsigned)time - cl.oldServerTime) >= 0 )
 			cl.oldServerTime = time;
 		cl.serverTime = cl.oldServerTime;

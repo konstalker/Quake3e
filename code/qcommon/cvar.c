@@ -714,9 +714,13 @@ cvar_t *Cvar_Set2( const char *var_name, const char *value, qboolean force ) {
 			CL_DeferRenderCvar( var_name, value, force );
 			return var;
 		}
-		queuedRendererValue = CL_QueueRenderGamma( var, value );
-		if ( !queuedRendererValue )
-			CL_SyncRenderer();
+		// A latched setting outside the live renderer group changes only
+		// the pending value. Synchronize when the value actually takes effect.
+		if ( force || !(var->flags & CVAR_LATCH) || var->group == CVG_RENDERER ) {
+			queuedRendererValue = CL_QueueRenderGamma( var, value );
+			if ( !queuedRendererValue )
+				CL_SyncRenderer();
+		}
 	}
 #endif
 

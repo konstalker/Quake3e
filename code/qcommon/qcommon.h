@@ -1200,6 +1200,7 @@ int CL_CmdFPS( void );
 qboolean CL_GameTicks( void );
 qboolean Com_OnPhysicsThread( void );
 qboolean Com_PhysicsWorkerActive( void );
+qboolean Com_YieldEngineLock( void ); // reacquire with Com_LockEngine only if true
 qboolean Com_MeasureGameWork( void );
 void Com_RecordGameWork( qboolean audio, int64_t usec );
 qboolean CL_RenderDrawSkipped( void );
@@ -1218,6 +1219,9 @@ void CL_RequestColorMappings( void );
 void NORETURN CL_RenderError( errorParm_t code, const char *message );
 
 void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta );
+void Com_RecordWorkerSend( qboolean sent );
+void Com_RecordServerMessage( int gapMs, int missing );
+void Com_RecordPlaybackLead( int aheadMs );
 void Com_CheckWorkerError( void );
 qboolean CL_GameCommand( void );
 void CL_KeyEvent (int key, qboolean down, unsigned time);

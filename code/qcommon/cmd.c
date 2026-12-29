@@ -499,10 +499,24 @@ typedef struct cmd_function_s
 
 // A server packet can tokenize another command between cgame's GETSERVERCOMMAND
 // and its ARGC/ARGV/ARGS traps. Keep token state, not the command buffer, private.
-static CMD_TLS int		cmd_argc;
-static CMD_TLS char		*cmd_argv[MAX_STRING_TOKENS]; // points into cmd_tokenized
-static CMD_TLS char		cmd_tokenized[BIG_INFO_STRING+MAX_STRING_TOKENS];
-static CMD_TLS char		cmd_cmd[BIG_INFO_STRING]; // original unparsed command
+typedef struct {
+	int argc;
+	char *argv[MAX_STRING_TOKENS]; // points into tokenized
+	char tokenized[BIG_INFO_STRING+MAX_STRING_TOKENS];
+	char cmd[BIG_INFO_STRING]; // original unparsed command
+	char args[BIG_INFO_STRING];
+} cmdTokens_t;
+
+// MinGW GCC can turn an indexed TLS array access into a .refptr to the
+// initial PE TLS template under LTO. Resolve the thread's base separately
+// so all indexing, including in inlined callers, uses the actual instance.
+#if defined(__MINGW32__) && !defined(__clang__)
+__attribute__((noinline))
+#endif
+static cmdTokens_t *Cmd_Tokens( void ) {
+	static CMD_TLS cmdTokens_t tokens;
+	return &tokens;
+}
 
 static	cmd_function_t	*cmd_functions;		// possible commands to execute
 
@@ -512,7 +526,7 @@ Cmd_Argc
 ============
 */
 int Cmd_Argc( void ) {
-	return cmd_argc;
+	return Cmd_Tokens()->argc;
 }
 
 
@@ -522,8 +536,9 @@ Cmd_Clear
 ============
 */
 void Cmd_Clear( void ) {
-	cmd_cmd[0] = '\0';
-	cmd_argc = 0;
+	cmdTokens_t *tokens = Cmd_Tokens();
+	tokens->cmd[0] = '\0';
+	tokens->argc = 0;
 }
 
 
@@ -533,10 +548,11 @@ Cmd_Argv
 ============
 */
 const char *Cmd_Argv( int arg ) {
-	if ( (unsigned)arg >= cmd_argc ) {
+	const cmdTokens_t *tokens = Cmd_Tokens();
+	if ( (unsigned)arg >= tokens->argc ) {
 		return "";
 	}
-	return cmd_argv[arg];
+	return tokens->argv[arg];
 }
 
 
@@ -561,22 +577,21 @@ Returns a single string containing argv(arg) to argv(argc()-1)
 ============
 */
 char *Cmd_ArgsFrom( int arg ) {
-	static CMD_TLS char cmd_args[BIG_INFO_STRING];
-	char *s;
+	cmdTokens_t *tokens = Cmd_Tokens();
+	char *s = tokens->args;
 	int i;
 
-	s = cmd_args;
 	*s = '\0';
 	if (arg < 0)
 		arg = 0;
-	for ( i = arg ; i < cmd_argc ; i++ ) {
-		s = Q_stradd( s, cmd_argv[i] );
-		if ( i != cmd_argc-1 ) {
+	for ( i = arg ; i < tokens->argc ; i++ ) {
+		s = Q_stradd( s, tokens->argv[i] );
+		if ( i != tokens->argc-1 ) {
 			s = Q_stradd( s, " " );
 		}
 	}
 
-	return cmd_args;
+	return tokens->args;
 }
 
 
@@ -604,7 +619,7 @@ https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=543
 */
 char *Cmd_Cmd( void )
 {
-	return cmd_cmd;
+	return Cmd_Tokens()->cmd;
 }
 
 
@@ -616,11 +631,12 @@ char *Cmd_Cmd( void )
 */
 void Cmd_Args_Sanitize( const char *separators )
 {
+	cmdTokens_t *tokens = Cmd_Tokens();
 	int i;
 
-	for( i = 1; i < cmd_argc; i++ )
+	for( i = 1; i < tokens->argc; i++ )
 	{
-		char *c = cmd_argv[i];
+		char *c = tokens->argv[i];
 
 		while ( ( c = strpbrk( c, separators ) ) != NULL ) {
 			*c = ' ';
@@ -643,6 +659,7 @@ will point into this temporary buffer.
 // NOTE TTimo define that to track tokenization issues
 //#define TKN_DBG
 static void Cmd_TokenizeString2( const char *text_in, qboolean ignoreQuotes ) {
+	cmdTokens_t *tokens = Cmd_Tokens();
 	const char *text;
 	char *textOut;
 
@@ -652,20 +669,20 @@ static void Cmd_TokenizeString2( const char *text_in, qboolean ignoreQuotes ) {
 #endif
 
 	// clear previous args
-	cmd_argc = 0;
-	cmd_cmd[0] = '\0';
+	tokens->argc = 0;
+	tokens->cmd[0] = '\0';
 
 	if ( !text_in ) {
 		return;
 	}
 
-	Q_strncpyz( cmd_cmd, text_in, sizeof( cmd_cmd ) );
+	Q_strncpyz( tokens->cmd, text_in, sizeof( tokens->cmd ) );
 
-	text = cmd_cmd; // read from safe-length buffer
-	textOut = cmd_tokenized;
+	text = tokens->cmd; // read from safe-length buffer
+	textOut = tokens->tokenized;
 
 	while ( 1 ) {
-		if ( cmd_argc >= ARRAY_LEN( cmd_argv ) ) {
+		if ( tokens->argc >= ARRAY_LEN( tokens->argv ) ) {
 			return;			// this is usually something malicious
 		}
 
@@ -681,7 +698,7 @@ static void Cmd_TokenizeString2( const char *text_in, qboolean ignoreQuotes ) {
 			// skip // comments
 			if ( text[0] == '/' && text[1] == '/' ) {
 				// accept protocol headers (e.g. http://) in command lines that matching "*?[a-z]://" pattern
-				if ( text < cmd_cmd + 3 || text[-1] != ':' || text[-2] < 'a' || text[-2] > 'z' ) {
+				if ( text < tokens->cmd + 3 || text[-1] != ':' || text[-2] < 'a' || text[-2] > 'z' ) {
 					return; // all tokens parsed
 				}
 			}
@@ -703,8 +720,7 @@ static void Cmd_TokenizeString2( const char *text_in, qboolean ignoreQuotes ) {
 		// handle quoted strings
 		// NOTE TTimo this doesn't handle \" escaping
 		if ( !ignoreQuotes && *text == '"' ) {
-			cmd_argv[cmd_argc] = textOut;
-			cmd_argc++;
+			tokens->argv[tokens->argc++] = textOut;
 			text++;
 			while ( *text && *text != '"' ) {
 				*textOut++ = *text++;
@@ -718,8 +734,7 @@ static void Cmd_TokenizeString2( const char *text_in, qboolean ignoreQuotes ) {
 		}
 
 		// regular token
-		cmd_argv[cmd_argc] = textOut;
-		cmd_argc++;
+		tokens->argv[tokens->argc++] = textOut;
 
 		// skip until whitespace, quote, or command
 		while ( *text > ' ' ) {
@@ -729,7 +744,7 @@ static void Cmd_TokenizeString2( const char *text_in, qboolean ignoreQuotes ) {
 
 			if ( text[0] == '/' && text[1] == '/' ) {
 				// accept protocol headers (e.g. http://) in command lines that matching "*?[a-z]://" pattern
-				if ( text < cmd_cmd + 3 || text[-1] != ':' || text[-2] < 'a' || text[-2] > 'z' ) {
+				if ( text < tokens->cmd + 3 || text[-1] != ':' || text[-2] < 'a' || text[-2] > 'z' ) {
 					break;
 				}
 			}
@@ -962,6 +977,7 @@ A complete command line has been parsed, so try to execute it
 */
 void Cmd_ExecuteString( const char *text ) {
 	cmd_function_t *cmd, **prev;
+	const char *name;
 
 #ifndef DEDICATED
 	// Loopback rcon can reach here directly, bypassing the worker's deferred
@@ -979,9 +995,10 @@ void Cmd_ExecuteString( const char *text ) {
 	}
 
 	// check registered command functions
+	name = Cmd_Argv( 0 );
 	for ( prev = &cmd_functions ; *prev ; prev = &cmd->next ) {
 		cmd = *prev;
-		if ( !Q_stricmp( cmd_argv[0], cmd->name ) ) {
+		if ( !Q_stricmp( name, cmd->name ) ) {
 			// rearrange the links so that the command will be
 			// near the head of the list next time it is used
 			*prev = cmd->next;

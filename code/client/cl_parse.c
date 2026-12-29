@@ -238,13 +238,17 @@ static qboolean CL_ParseSnapshot( msg_t *msg, qboolean backend ) {
 
 	frame->parseEntitiesNum = cl.parseEntitiesNum;
 	frame->ping = 999;
-	for ( i = 0; i < PACKET_BACKUP; i++ ) {
-		int packetNum = (clc.netchan.outgoingSequence - 1 - i) & PACKET_MASK;
-		if ( frame->ps.commandTime - cl.outPackets[packetNum].p_serverTime >= 0 ) {
-			// A queued snapshot can predate packets sent while waiting for present.
-			int age = (int)((unsigned)frame->receivedTime - cl.outPackets[packetNum].p_realtime);
-			if ( age < 0 )
-				continue;
+	for ( i = 0; i < CL_OUTPACKET_BACKUP; i++ ) {
+		unsigned slotNum = ((unsigned)clc.netchan.outgoingSequence - 1 - i) & CL_OUTPACKET_MASK;
+		const outPacket_t *packet = &cl.outPackets[slotNum];
+		int age;
+		if ( !packet->p_hasCmd )
+			continue;
+		// A queued snapshot can predate packets sent while waiting for present.
+		age = (int)((unsigned)frame->receivedTime - packet->p_realtime);
+		if ( age >= 999 )
+			break;
+		if ( age >= 0 && (int)((unsigned)frame->ps.commandTime - packet->p_serverTime) >= 0 ) {
 			frame->ping = age;
 			break;
 		}
@@ -311,6 +315,13 @@ void CL_SystemInfoChanged( qboolean onlyGame ) {
 	// https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=475
 	// in some cases, outdated cp commands might get sent with this news serverId
 	cl.serverId = atoi( Info_ValueForKey( systemInfo, "sv_serverid" ) );
+
+	// Mirror server movement rules for cgame prediction only. A server
+	// cannot change the local command rate or leave cvars for the next map.
+	cl.pmoveFixed = atoi( Info_ValueForKey( systemInfo, "pmove_fixed" ) ) != 0;
+	cl.pmoveMsec = atoi( Info_ValueForKey( systemInfo, "pmove_msec" ) );
+	if ( cl.pmoveMsec < 1 || cl.pmoveMsec > 1000 )
+		cl.pmoveMsec = 8;
 
 	// don't set any vars when playing a demo
 	if ( clc.demoplaying ) {

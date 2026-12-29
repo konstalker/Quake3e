@@ -747,10 +747,15 @@ void SCR_UpdateScreen( void ) {
 				NET_IsLocalAddress( &clc.netchan.remoteAddress ) && Com_PhysicsWorkerActive() :
 				clc.backendNetwork );
 		if ( concurrent ) {
-			if ( cl.draw.cmdNumber != cl.cmdNumber ) {
-				cl.draw.cmdNumber = cl.cmdNumber;
-				Com_Memcpy( cl.draw.cmds, cl.cmds, sizeof( cl.draw.cmds ) );
+			// The two rings share indices. Only slots produced since the last
+			// pin can differ; a stalled VM can still require the whole ring.
+			unsigned count = (unsigned)cl.cmdNumber - cl.draw.cmdNumber;
+			count = MIN( count, CL_CMD_BACKUP );
+			while ( count ) {
+				unsigned slot = ((unsigned)cl.cmdNumber - --count) & CL_CMD_MASK;
+				cl.draw.cmds[slot] = cl.cmds[slot];
 			}
+			cl.draw.cmdNumber = cl.cmdNumber;
 			cl.draw.cmdTiming = cl.cmdTiming;
 			cl.draw.snap = cl.snap;
 			cl.draw.traceOptions = CM_GetTraceOptions();

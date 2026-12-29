@@ -829,6 +829,9 @@ void Sys_SendPacket( int length, const void *data, const netadr_t *to ) {
 
 	if( ret == SOCKET_ERROR ) {
 		int err = socketError;
+#ifndef DEDICATED
+		Com_RecordWorkerSend( qfalse );
+#endif
 
 		// wouldblock is silent
 		if( err == EAGAIN ) {
@@ -842,6 +845,11 @@ void Sys_SendPacket( int length, const void *data, const netadr_t *to ) {
 
 		Com_Printf( "Sys_SendPacket: %s\n", NET_ErrorString() );
 	}
+#ifndef DEDICATED
+	else {
+		Com_RecordWorkerSend( qtrue );
+	}
+#endif
 }
 
 

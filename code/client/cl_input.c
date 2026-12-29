@@ -770,11 +770,23 @@ static void CL_UpdateCmdClock( unsigned now, int dropped ) {
 	offset = (unsigned)cl.snap.serverTime - (cl.snap.receivedTime ? (unsigned)cl.snap.receivedTime : now);
 	error = (int)(offset - t->serverDelta);
 	if ( !t->haveSnapshot || (int)(cl.snap.serverTime - t->snapTime) < 0 ||
-		((cl.snap.snapFlags ^ t->snapFlags) & SNAPFLAG_SERVERCOUNT) ) {
+		((cl.snap.snapFlags ^ t->snapFlags) & SNAPFLAG_SERVERCOUNT) ||
+		((t->snapFlags & SNAPFLAG_NOT_ACTIVE) && !(cl.snap.snapFlags & SNAPFLAG_NOT_ACTIVE)) ) {
 		// Priming commands and commands from the previous map don't
 		// establish the new level's clock (zero is a valid timestamp).
 		t->haveStamp = qfalse;
 		t->serverDelta = offset;
+	} else if ( clc.backendNetwork ) {
+		// A queue draining can put serverTime far ahead of our commands.
+		// Only our own authoritative player state can establish that the
+		// server has actually simulated past the current input timeline.
+		unsigned localStamp = t->lastStamp + (now - t->time);
+		t->serverDelta = offset;
+		if ( t->haveStamp && cl.snap.ps.clientNum == clc.clientNum && !(cl.snap.ps.pm_flags & PMF_FOLLOW) &&
+			(int)((unsigned)cl.snap.ps.commandTime - localStamp) > CL_CMD_RESYNC_MSEC ) {
+			t->haveStamp = qfalse;
+			t->serverDelta = (unsigned)cl.snap.ps.commandTime - now;
+		}
 	} else if ( dropped || error > 500 || error < -500 ) {
 		t->serverDelta = offset;
 	} else if ( error > 100 || error < -100 ) {
@@ -799,15 +811,24 @@ commands takes precedence over rate limiting; duplicates use spare room.
 */
 static qboolean CL_PacketDue( qboolean last ) {
 	clCmdTiming_t *t = &cl.cmdTiming;
-	int previous;
+	int previous, capacity = MAX_PACKET_USERCMDS;
 	qboolean full;
 
 	if ( clc.demoplaying || cls.state == CA_CINEMATIC ) {
 		return qfalse;
 	}
 
-	previous = (clc.netchan.outgoingSequence - 1) & PACKET_MASK;
-	full = (unsigned)cl.cmdNumber - cl.outPackets[previous].p_cmdNumber >= MAX_PACKET_USERCMDS;
+	previous = (clc.netchan.outgoingSequence - 1) & CL_OUTPACKET_MASK;
+	if ( clc.backendNetwork && cl_packetdup->integer && !*clc.downloadTempName ) {
+		// A stalled poll may produce several packets. Leave room to repeat
+		// each batch in the next packets, without increasing the normal
+		// packet rate when the requested history cannot fit on the wire.
+		int pps = cl_maxpackets->integer;
+		int normal = (t->rate + pps - 1) / pps;
+		int batch = MAX_PACKET_USERCMDS / (1 + cl_packetdup->integer);
+		capacity = MIN( MAX_PACKET_USERCMDS, MAX( normal, batch ) );
+	}
+	full = (unsigned)cl.cmdNumber - cl.outPackets[previous].p_cmdNumber >= capacity;
 	if ( *clc.downloadTempName && t->time - t->lastPacketTime < 50 ) {
 		return full;
 	}
@@ -897,13 +918,13 @@ static void CL_CreateNewCommandsAt( unsigned now ) {
 
 		// Snapshot jitter must not stretch individual pmove steps. Rebase
 		// only on a clock discontinuity or when skipping stale windows.
-		if ( !dropped && drift >= -CL_CMD_RESYNC_MSEC && drift <= CL_CMD_RESYNC_MSEC ) {
+		if ( clc.backendNetwork ) {
+			// Arrival offsets measure downstream delay as well as clock drift.
+			// Never add that delay to movement. A correction can only shorten
+			// a gap already left by skipped local windows, not a pmove step.
+			offset = fixed + MAX( -dropped, MIN( drift, 0 ) );
+		} else if ( !dropped && drift >= -CL_CMD_RESYNC_MSEC && drift <= CL_CMD_RESYNC_MSEC ) {
 			offset = fixed;
-		} else if ( clc.backendNetwork && drift < -dropped ) {
-			// A delayed remote snapshot is not a pause. Absorb a negative
-			// correction only in time already lost to a local scheduler stall.
-			// A new map clears haveStamp above and starts a fresh timeline.
-			offset = fixed - dropped;
 		} else if ( drift < -dropped ) {
 			// The server may have simulated less than our catch-up budget.
 			// Keep only complete windows newer than the last generated stamp.
@@ -1001,7 +1022,7 @@ static qboolean CL_ReadyToSendPacket( void ) {
 		return qtrue;
 	}
 
-	oldPacketNum = (clc.netchan.outgoingSequence - 1) & PACKET_MASK;
+	oldPacketNum = (clc.netchan.outgoingSequence - 1) & CL_OUTPACKET_MASK;
 	// p_realtime is a Sys_Milliseconds() wall-clock stamp (see CL_WritePacket)
 	delta = Sys_Milliseconds() - cl.outPackets[ oldPacketNum ].p_realtime;
 	if ( delta < 1000 / cl_maxpackets->integer ) {
@@ -1078,7 +1099,7 @@ void CL_WritePacket( int repeat ) {
 
 	// CL_PacketDue guarantees that all fresh commands fit. Trim only
 	// the oldest duplicates when cl_packetdup requests more history.
-	oldPacketNum = (clc.netchan.outgoingSequence - 1 - cl_packetdup->integer) & PACKET_MASK;
+	oldPacketNum = (clc.netchan.outgoingSequence - 1 - cl_packetdup->integer) & CL_OUTPACKET_MASK;
 	count = (int)((unsigned)cl.cmdNumber - cl.outPackets[oldPacketNum].p_cmdNumber);
 	if ( count > MAX_PACKET_USERCMDS ) {
 		count = MAX_PACKET_USERCMDS;
@@ -1117,12 +1138,13 @@ void CL_WritePacket( int repeat ) {
 	//
 	// deliver the message
 	//
-	packetNum = clc.netchan.outgoingSequence & PACKET_MASK;
+	packetNum = clc.netchan.outgoingSequence & CL_OUTPACKET_MASK;
 	// wall-clock stamp for ping measurement: cls.realtime only advances
 	// per rendered frame, which would quantize ping to the frame interval
 	cl.outPackets[ packetNum ].p_realtime = Sys_Milliseconds();
 	cl.outPackets[ packetNum ].p_serverTime = oldcmd->serverTime;
 	cl.outPackets[ packetNum ].p_cmdNumber = cl.cmdNumber;
+	cl.outPackets[ packetNum ].p_hasCmd = count > 0;
 	cl.cmdTiming.lastPacketTime = cl.cmdTiming.time;
 	clc.lastPacketSentTime = cl.outPackets[ packetNum ].p_realtime;
 
@@ -1289,7 +1311,7 @@ void CL_InitInput( void ) {
 	Cvar_SetDescription( cl_maxpackets, "Target client packets per second, independent of render framerate. A full packet of new usercmds is sent early to avoid losing input." );
 	cl_packetdup = Cvar_Get( "cl_packetdup", "1", CVAR_ARCHIVE_ND );
 	Cvar_CheckRange( cl_packetdup, "0", "5", CV_INTEGER );
-	Cvar_SetDescription( cl_packetdup, "Limits the number of previous client commands added in packet, helps in packet loss mitigation, increases client command packets size a bit." );
+	Cvar_SetDescription( cl_packetdup, "Repeat movement commands from this many previous packets, up to the protocol limit of 32 commands per packet." );
 
 	cl_run = Cvar_Get( "cl_run", "1", CVAR_ARCHIVE_ND );
 	Cvar_SetDescription( cl_run, "Persistent player running movement." );

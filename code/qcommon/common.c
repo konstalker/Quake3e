@@ -137,6 +137,17 @@ void Com_UnlockEngine( void ) {
 	FairLock_Release( &com_engineFairLock, com_engineTicket );
 }
 
+#ifndef DEDICATED
+// A wait inside a nested engine operation must not expose the caller's
+// partially updated state. Only yield the outermost main-thread lock.
+qboolean Com_YieldEngineLock( void ) {
+	if ( com_engineLockDepth != 1 || com_isPhysics || com_shuttingDown || com_errorEntered )
+		return qfalse;
+	Com_UnlockEngine();
+	return qtrue;
+}
+#endif
+
 void Com_ForceUnlockEngine( void ) {
 	if ( com_engineLockDepth ) {
 		com_engineLockDepth = 1;
@@ -4835,6 +4846,9 @@ typedef struct {
 
 typedef struct {
 	timing_t step, interval, lock, held, dispatch, server;
+	timing_t txGap, rxGap;
+	int64_t lastSend;
+	unsigned sends, sendErrors, missing, aheadTicks, aheadPeak;
 	int64_t longestHold;
 	int packets, maxPackets;
 	int64_t lastStep, dropped;
@@ -4878,6 +4892,39 @@ void Com_RecordCmdBatch( int count, int droppedMsec, int minDelta, int maxDelta 
 		simStats.maxDelta = maxDelta;
 }
 
+// All three observations are made under the engine lock. A successful
+// sendto is not an ACK, and a sequence gap can also mean reordering.
+void Com_RecordWorkerSend( qboolean sent ) {
+	int64_t now;
+	if ( !com_measureLocks || !com_isPhysics || com_sv_running->integer )
+		return;
+	if ( !sent ) {
+		simStats.sendErrors++;
+		return;
+	}
+	now = Sys_Microseconds();
+	if ( simStats.lastSend )
+		Com_Sample( &simStats.txGap, now - simStats.lastSend );
+	simStats.lastSend = now;
+	simStats.sends++;
+}
+
+void Com_RecordServerMessage( int gapMs, int missing ) {
+	if ( !com_measureLocks )
+		return;
+	if ( gapMs >= 0 )
+		Com_Sample( &simStats.rxGap, gapMs );
+	if ( missing > 0 )
+		simStats.missing += missing;
+}
+
+void Com_RecordPlaybackLead( int aheadMs ) {
+	if ( com_measureLocks && aheadMs > 0 ) {
+		simStats.aheadTicks++;
+		simStats.aheadPeak = MAX( simStats.aheadPeak, (unsigned)aheadMs );
+	}
+}
+
 static int QDECL Com_CompareFrameTime( const void *a, const void *b ) {
 	return *(const int *)a - *(const int *)b;
 }
@@ -4908,6 +4955,8 @@ static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late,
 	sim = simStats;
 	Com_Memset( &simStats, 0, sizeof( simStats ) );
 	simStats.lastStep = sim.lastStep;
+	if ( backendNetwork )
+		simStats.lastSend = sim.lastSend;
 	Com_UnlockEngine();
 	qsort( samples, n, sizeof( *samples ), Com_CompareFrameTime );
 	Com_Printf( "Game tick (us) n:%d avg:%.0f p50:%d p95:%d p99:%d p99.9:%d max:%d missed:%d\n",
@@ -4924,6 +4973,10 @@ static void Com_ReportFrameStats( int64_t now, int64_t beforeWait, int64_t late,
 	if ( backendNetwork || sim.packets )
 		Com_Printf( "Backend UDP:%d maxBatch:%d dispatch (us avg/peak):%.0f/%.0f\n",
 			sim.packets, sim.maxPackets, Com_Mean( &sim.dispatch ), (double)sim.dispatch.peak );
+	if ( backendNetwork )
+		Com_Printf( "Remote: tx:%u sendErrors:%u txGapMs:%.2f/%.2f rxGapMs:%.2f/%.0f seqGaps:%u aheadTicks:%u aheadPeakMs:%u\n",
+			sim.sends, sim.sendErrors, Com_Mean( &sim.txGap ) / 1000.0, sim.txGap.peak / 1000.0,
+			Com_Mean( &sim.rxGap ), (double)sim.rxGap.peak, sim.missing, sim.aheadTicks, sim.aheadPeak );
 	Com_Printf( "Game work (us avg/peak) VM+scene:%.0f/%.0f sound:%.0f/%.0f serverTick:%.0f/%.0f engineHeld main:%.0f/%.0f worker:%.0f/%.0f\n",
 		Com_Mean( &frameStats.scene ), (double)frameStats.scene.peak, Com_Mean( &frameStats.audio ), (double)frameStats.audio.peak,
 		Com_Mean( &sim.server ), (double)sim.server.peak, Com_Mean( &frameStats.held ), (double)frameStats.longestHold,

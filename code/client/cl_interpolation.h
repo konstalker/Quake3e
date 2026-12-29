@@ -102,7 +102,8 @@ typedef struct {
 static struct {
 	clSceneEntity_t queue[MAX_GENTITIES];
 	int count;
-	qboolean collecting;
+	qboolean collecting, interpolateView;
+	float predict;
 	clMotion_t view;
 	int cmdRate, clientNum, teleport, serverId;
 	unsigned scene, modelTime;
@@ -117,13 +118,24 @@ static void CL_ResetInterpolation( void ) {
 	renderMotion.modelCount = 0;
 }
 
+static void CL_SampleViewSettings( void ) {
+	renderMotion.interpolateView = !Cvar_VariableIntegerValue( "cg_nopredict" ) &&
+		!Cvar_VariableIntegerValue( "cg_thirdPerson" ) && !Cvar_VariableIntegerValue( "g_synchronousClients" );
+	renderMotion.predict = cl_interpolationPredict->value;
+}
+
 static void CL_BeginInterpolation( void ) {
 	renderMotion.count = 0;
 	renderMotion.collecting = cl_interpolation->integer && cls.state == CA_ACTIVE &&
 		cl.snap.valid && !clc.demoplaying && cl.cmdTiming.running && cl.cmdTiming.haveStamp &&
 		com_timescale->value == 1.0f && !CL_CheckPaused() && !Cvar_VariableIntegerValue( "fixedtime" );
-	if ( !renderMotion.collecting )
+	if ( !renderMotion.collecting ) {
 		CL_ResetInterpolation();
+	} else if ( cl.draw.active ) {
+		// Pin settings before unlocking for the VM. Synchronous draws can
+		// still pick up changes made by the VM when it submits its view.
+		CL_SampleViewSettings();
+	}
 }
 
 static void CL_FlushEntities( void ) {
@@ -310,9 +322,10 @@ static void CL_InterpolateView( refdef_t *view ) {
 		renderMotion.serverId = cl.serverId;
 	}
 	CL_InterpolateModels( view->time );
+	if ( !cl.draw.active )
+		CL_SampleViewSettings();
 	if ( !cmd->step || age < -cmd->step || age > 2 * cmd->step || (ps->pm_flags & PMF_FOLLOW) ||
-		ps->pm_type > PM_SPECTATOR || Cvar_VariableIntegerValue( "cg_nopredict" ) ||
-		Cvar_VariableIntegerValue( "cg_thirdPerson" ) || Cvar_VariableIntegerValue( "g_synchronousClients" ) ) {
+		ps->pm_type > PM_SPECTATOR || !renderMotion.interpolateView ) {
 		renderMotion.view.valid = qfalse;
 		return;
 	}
@@ -320,7 +333,7 @@ static void CL_InterpolateView( refdef_t *view ) {
 	// A movement window may finish between worker polls. The lead shifts
 	// the target on the render clock; don't clamp it to the poll phase.
 	// With prediction off retain just the old sub-ms timestamp correction.
-	leadUs = MIN( 8000, (int)(delayUs * cl_interpolationPredict->value) );
+	leadUs = MIN( 8000, (int)(delayUs * renderMotion.predict) );
 	lagUs = delayUs - leadUs - age * 1000 - com_frameFractionUs;
 	lagUs = MAX( lagUs, leadUs ? -8000 : -1000 );
 	CL_MotionOffset( &renderMotion.view, cmd->lastStamp, view->vieworg, lagUs, offset );

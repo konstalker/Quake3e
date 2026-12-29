@@ -75,6 +75,26 @@ static void TestNetwork( void ) {
 	}
 }
 
+// No packets lost. The previous snapshot must cover playback right up
+// to the next arrival, even when either transit time or send rate alternates.
+static int TestJitter( int jitter, int extraStep ) {
+	clSnapshotClock_t clock = {0};
+	int i, sent = 0, overruns = 0, peak = 0;
+	for ( i = 0; i < 300; i++ ) {
+		int before = sent, arrival;
+		sent += 50 + (i % 2 ? extraStep : 0);
+		arrival = sent + (i % 2 ? jitter : 0);
+		if ( i >= 100 ) {
+			int ahead = CL_SampleSnapshotTime( &clock, arrival - 1 ) - (10000 + before);
+			overruns += ahead > 0;
+			peak = MAX( peak, ahead );
+		}
+		CL_ObserveSnapshotTime( &clock, arrival, 10000 + sent, 0 );
+	}
+	printf( "jitter %d ms, step 50/%d ms: %d/200 overruns, peak %d ms\n", jitter, 50 + extraStep, overruns, peak );
+	return overruns;
+}
+
 static void TestReset( void ) {
 	clSnapshotClock_t clock = {0};
 	int before;
@@ -104,6 +124,9 @@ int main( void ) {
 	TestCadence( UINT_MAX - 3750u, INT_MAX - 3500u, 8 );
 	TestNetwork();
 	TestReset();
+	int late = TestJitter( 20, 0 );
+	late += TestJitter( 0, 50 );
+	assert( !late );
 	puts( "PASS: snapshot cadence, burst, loss, 160 ms step, 125/250 FPS, wrap and reset" );
 	return 0;
 }

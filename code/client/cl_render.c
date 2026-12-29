@@ -70,6 +70,7 @@ static sysMutex_t *renderMutex;
 static qboolean available, forceSync, gammaPending, skipDraw;
 static unsigned int resourceEpoch;
 static int64_t buildEstimate;
+static framePacer_t syncDisplay;
 static struct {
 	unsigned int barriers, cacheHits, misses, preloaded;
 	int64_t barrierUs, barrierPeak, loadUs, loadPeak;
@@ -132,6 +133,10 @@ qboolean CL_OnRenderThread( void ) {
 
 qboolean CL_RenderWorkerActive( void ) {
 	return renderThread != NULL;
+}
+
+qboolean CL_RecordingDraws( void ) {
+	return building != NULL;
 }
 
 qboolean CL_RenderDrawSkipped( void ) {
@@ -348,6 +353,7 @@ static int CL_RenderWorker( void *unused ) {
 
 static void CL_StopRenderWorker( void ) {
 	int64_t start, elapsed;
+	qboolean yielded;
 	if ( !renderThread )
 		return;
 
@@ -358,7 +364,13 @@ static void CL_StopRenderWorker( void ) {
 	mailbox.builder = NULL;
 	Sys_UnlockMutex( renderMutex );
 	Sys_SignalWake( renderWake );
+	// During a pinned remote draw only main can change the map or the
+	// context. Let the network worker progress while present drains, not
+	// while replaying the prefix or mutating renderer/FS state below.
+	yielded = cl.draw.active && clc.backendNetwork && !com_sv_running->integer && Com_YieldEngineLock();
 	Sys_WaitThread( renderThread );
+	if ( yielded )
+		Com_LockEngine();
 	renderThread = NULL;
 	mailbox.replaying = NULL;
 	if ( !GLimp_SetCurrent( qtrue ) )
@@ -386,7 +398,10 @@ static qboolean CL_StartRenderWorker( void ) {
 		mailbox.deadline = 0;
 		renderThread = Sys_CreateThread( "renderer", CL_RenderWorker, NULL );
 		if ( renderThread ) {
+			qboolean yielded = clc.backendNetwork && !com_sv_running->integer && Com_YieldEngineLock();
 			Sys_WaitWake( renderStarted );
+			if ( yielded )
+				Com_LockEngine();
 			if ( mailbox.bound )
 				return qtrue;
 			CL_StopRenderWorker();
@@ -422,6 +437,7 @@ void CL_ForceSyncFrame( void ) {
 void CL_AbortRender( void ) {
 	building = NULL;
 	skipDraw = forceSync = qfalse;
+	syncDisplay.rate = 0;
 	CL_StopRenderWorker();
 	if ( mailbox.failed )
 		mailbox.controlRead = mailbox.controlWrite;
@@ -518,13 +534,30 @@ void CL_BeginRenderTick( void ) {
 	skipDraw = qfalse;
 	if ( !renderAPI.BeginFrame )
 		return;
-	if ( !CL_GameTicks() || forceSync || CIN_HasVideos() || Cvar_CheckGroup( CVG_RENDERER ) ||
-		Cvar_VariableIntegerValue( "r_debugSurface" ) || !CL_StartRenderWorker() ) {
+	if ( !CL_GameTicks() || forceSync || Cvar_CheckGroup( CVG_RENDERER ) ) {
+		syncDisplay.rate = 0;
 		CL_SyncRenderer();
 		return;
 	}
 
 	rate = Com_FrameRateMilliHz(); // may query the OS display; window owner only
+	if ( CIN_HasVideos() || Cvar_VariableIntegerValue( "r_debugSurface" ) || !CL_StartRenderWorker() ) {
+		CL_SyncRenderer();
+		// Video shaders and unsupported contexts need synchronous drawing,
+		// not an extra GPU submission on every intermediate prediction tick.
+		if ( rate > 0 && rate < CL_CmdFPS() * 1000 ) {
+			now = Sys_Microseconds();
+			Frame_SetRate( &syncDisplay, rate, now );
+			if ( now < syncDisplay.deadline )
+				skipDraw = qtrue;
+			else
+				Frame_Advance( &syncDisplay, now );
+		} else {
+			syncDisplay.rate = 0;
+		}
+		return;
+	}
+	syncDisplay.rate = 0;
 	tickUs = 1000000 / MAX( 1, CL_CmdFPS() );
 	now = Sys_Microseconds();
 	Sys_LockMutex( renderMutex );
@@ -883,7 +916,10 @@ static qhandle_t CL_RegisterMedia( refMediaKind_t kind, const char *name, qhandl
 	const char *p;
 	unsigned int index, probe, hash = 2166136261u;
 	qhandle_t handle;
-	if ( !available || !name || !*name || strlen( name ) >= MAX_QPATH ) {
+	// Invalid handles need neither a context handoff nor a driver call.
+	if ( !name || !*name || strlen( name ) >= MAX_QPATH )
+		return 0;
+	if ( !available ) {
 		CL_SyncRenderer();
 		return reg( name );
 	}
