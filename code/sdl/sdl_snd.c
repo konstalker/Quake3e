@@ -30,6 +30,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../client/snd_local.h"
 #include "../client/client.h"
 
+#include <limits.h>
+
 qboolean snd_inited = qfalse;
 
 extern cvar_t *s_khz;
@@ -198,7 +200,8 @@ qboolean SNDDMA_Init( void )
 {
 	SDL_AudioSpec desired;
 	SDL_AudioSpec obtained;
-	int tmp, callbackSamples;
+	int tmp, callbackSamples, sampleBytes;
+	unsigned int mixSamples;
 
 	if ( snd_inited )
 		return qtrue;
@@ -282,6 +285,13 @@ qboolean SNDDMA_Init( void )
 	//  know if it's a good value overall, but at least we know it's
 	//  reasonable...this is why I let the user override.
 	callbackSamples = obtained.samples * obtained.channels;
+	sampleBytes = SDL_AUDIO_BITSIZE( obtained.format ) / 8;
+	if ( callbackSamples <= 0 || sampleBytes <= 0 || obtained.freq <= 0 )
+	{
+		Com_Printf( "SNDDMA_Init: invalid SDL audio spec\n" );
+		goto error;
+	}
+
 	tmp = s_sdlMixSamps->integer;
 	if ( tmp <= 0 )
 		tmp = callbackSamples * 10;
@@ -291,26 +301,28 @@ qboolean SNDDMA_Init( void )
 
 	// samples must be divisible by number of channels
 	tmp -= tmp % obtained.channels;
-	// round up to next power of 2
-	tmp = log2pad( tmp, 1 );
+	// Round up from a channel-aligned minimum of two callbacks.
+	mixSamples = log2pad( tmp, 1 );
+	if ( mixSamples > (unsigned int)(INT_MAX / sampleBytes) )
+	{
+		Com_Printf( "SNDDMA_Init: invalid DMA buffer size (%u samples)\n", mixSamples );
+		goto error;
+	}
 
 	dmapos = 0;
 	dma.samplebits = SDL_AUDIO_BITSIZE( obtained.format );
 	dma.isfloat = SDL_AUDIO_ISFLOAT( obtained.format );
 	dma.channels = obtained.channels;
-	dma.samples = tmp;
+	dma.samples = mixSamples;
 	dma.fullsamples = dma.samples / dma.channels;
 	dma.submission_chunk = 1;
 	dma.speed = obtained.freq;
-	dmasize = (dma.samples * (dma.samplebits/8));
+	dmasize = dma.samples * sampleBytes;
 	dma.buffer = calloc(1, dmasize);
 	if ( !dma.buffer )
 	{
 		Com_Printf( "SNDDMA_Init: failed to allocate %i bytes for DMA buffer\n", dmasize );
-		SDL_CloseAudioDevice( sdlPlaybackDevice );
-		sdlPlaybackDevice = 0;
-		SDL_QuitSubSystem( SDL_INIT_AUDIO );
-		return qfalse;
+		goto error;
 	}
 
 #ifdef USE_SDL_AUDIO_CAPTURE
@@ -356,6 +368,12 @@ qboolean SNDDMA_Init( void )
 	Com_Printf("SDL audio initialized.\n");
 	snd_inited = qtrue;
 	return qtrue;
+
+error:
+	SDL_CloseAudioDevice( sdlPlaybackDevice );
+	sdlPlaybackDevice = 0;
+	SDL_QuitSubSystem( SDL_INIT_AUDIO );
+	return qfalse;
 }
 
 

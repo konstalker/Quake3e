@@ -71,7 +71,7 @@ void R_LoadBMP( const char *name, byte **pic, int *width, int *height )
 	// load the file
 	//
 	length = ri.FS_ReadFile( ( char * ) name, &buffer.v);
-	if (!buffer.b || length < 0) {
+	if (length < 0 || !buffer.b) {
 		return;
 	}
 

@@ -1,6 +1,6 @@
 CMAKE_MINIMUM_REQUIRED(VERSION 3.12)
 
-PROJECT(quake3e)
+PROJECT(quake3e C)
 
 SET(CNAME "quake3e")
 SET(DNAME "quake3e.ded")

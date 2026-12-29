@@ -232,7 +232,7 @@ static int	eventFractionUs;
 static int	com_frameNumber;
 
 qboolean	com_errorEntered = qfalse;
-qboolean	com_fullyInitialized = qfalse;
+static qboolean com_fullyInitialized = qfalse;
 
 // renderer window states
 qboolean	gw_minimized = qfalse; // this will be always true for dedicated servers
@@ -298,6 +298,11 @@ void FORMAT_PRINTF(1, 2) QDECL Com_Printf( const char *fmt, ... ) {
 	va_start( argptr, fmt );
 	len = Q_vsnprintf( msg, sizeof( msg ), fmt, argptr );
 	va_end( argptr );
+	if ( len < 0 ) {
+		len = 0;
+	} else if ( len >= (int)sizeof( msg ) ) {
+		len = sizeof( msg ) - 1;
+	}
 
 #ifndef DEDICATED
 	if ( CL_OnRenderThread() ) {
@@ -914,7 +919,7 @@ int Com_Filter( const char *filter, const char *name )
 	while(*filter) {
 		if (*filter == '*') {
 			filter++;
-			for (i = 0; *filter; i++) {
+			for (i = 0; *filter && i < (int)sizeof( buf ) - 1; i++) {
 				if (*filter == '*' || *filter == '?')
 					break;
 				buf[i] = *filter;
@@ -929,6 +934,8 @@ int Com_Filter( const char *filter, const char *name )
 			}
 		}
 		else if (*filter == '?') {
+			if ( *name == '\0' )
+				return qfalse;
 			filter++;
 			name++;
 		}
@@ -936,6 +943,8 @@ int Com_Filter( const char *filter, const char *name )
 			filter++;
 		}
 		else if (*filter == '[') {
+			if ( *name == '\0' )
+				return qfalse;
 			filter++;
 			found = qfalse;
 			while(*filter && !found) {
@@ -957,7 +966,7 @@ int Com_Filter( const char *filter, const char *name )
 				if (*filter == ']' && *(filter+1) != ']') break;
 				filter++;
 			}
-			filter++;
+			if (*filter) filter++;
 			name++;
 		}
 		else {
@@ -2473,7 +2482,7 @@ qboolean Hunk_CheckMark( ha_pref preference )
 	if ( preference == h_low ) {
 		hunk = &hunk_low;
 	} else {
-		hunk = &hunk_low;
+		hunk = &hunk_high;
 	}
 
 	if( hunk->mark != 0  ) {
@@ -3372,10 +3381,10 @@ Com_CustomDefaultCfgName
 
 Returns the validated file name of the custom default config
 (the com_customDefaultCfg cvar), or NULL if it must not be
-executed. Any file may be used as the custom default config
-except q3config.cfg/q3config_server.cfg and autoexec.cfg:
-those keep their fixed places in the startup order and must
-not be executed twice (or at the wrong point) via this cvar.
+executed. q3config.cfg/q3config_server.cfg and autoexec.cfg
+keep their fixed places in the startup order and must not
+be executed twice (or at the wrong point) via this cvar.
+The filesystem also reserves paths containing "q3key".
 The .cfg extension is added if missing, mirroring Cmd_Exec_f.
 ==================
 */
@@ -3398,6 +3407,11 @@ static const char *Com_CustomDefaultCfgName( char *buffer, int buffersize ) {
 
 	Q_strncpyz( buffer, name, buffersize );
 	COM_DefaultExtension( buffer, buffersize, ".cfg" );
+	if ( strstr( buffer, "q3key" ) ) {
+		Com_Printf( S_COLOR_YELLOW "Ignoring com_customDefaultCfg \"%s\": "
+			"rename the config: q3key is reserved in filesystem paths\n", name );
+		return NULL;
+	}
 
 	// compare the base name, so "subdir/q3config.cfg" is rejected too
 	base = buffer;
@@ -3506,6 +3520,7 @@ void Com_GameRestart( int checksumFeed, qboolean clientRestart )
 		// Reset console command history
 		Con_ResetHistory();
 
+		Com_Shutdown();
 		// Shutdown FS early so Cvar_Restart will not reset old game cvars
 		FS_Shutdown( qtrue );
 
@@ -5817,13 +5832,16 @@ void Field_CompleteCommand( const char *cmd, qboolean doCommands, qboolean doCva
 	completionArgument = Cmd_Argc();
 
 	// If there is trailing whitespace on the cmd
-	if( *( cmd + strlen( cmd ) - 1 ) == ' ' )
 	{
-		completionString = "";
-		completionArgument++;
+		size_t cmdLen = strlen( cmd );
+		if ( cmdLen > 0 && cmd[ cmdLen - 1 ] == ' ' )
+		{
+			completionString = "";
+			completionArgument++;
+		}
+		else
+			completionString = Cmd_Argv( completionArgument - 1 );
 	}
-	else
-		completionString = Cmd_Argv( completionArgument - 1 );
 
 #ifndef DEDICATED
 	// Unconditionally add a '\' to the start of the buffer

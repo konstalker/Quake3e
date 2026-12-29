@@ -692,7 +692,10 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 	case CG_R_REGISTERSHADERNOMIP:
 		return re.RegisterShaderNoMip( VMA(1) );
 	case CG_R_REGISTERFONT:
-		re.RegisterFont( VMA(1), args[2], VMA(3));
+		if ( !args[3] )
+			return 0;
+		VM_CHECKBOUNDS( cgvm, args[3], sizeof( fontInfo_t ) );
+		re.RegisterFont( VMA(1), args[2], VMA(3) );
 		return 0;
 	case CG_R_CLEARSCENE:
 		renderMotion.count = 0;
@@ -706,10 +709,10 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 	case CG_R_ADDPOLYSTOSCENE: {
 		int verts = args[2];
 		int num = args[0] == CG_R_ADDPOLYTOSCENE ? 1 : args[4];
-		if ( !args[1] || verts <= 0 || num <= 0 )
+		if ( !args[1] || !args[3] || verts <= 0 || num <= 0 )
 			return 0;
-		if ( verts > INT_MAX / num )
-			Com_Error( ERR_DROP, "CG_R_ADDPOLYSTOSCENE: too many vertices" );
+		if ( (uint64_t)verts * num > (uint64_t)INT_MAX / sizeof( polyVert_t ) )
+			Com_Error( ERR_DROP, "CG_R_ADDPOLYSTOSCENE: poly vertex count overflow" );
 		VM_CHECKBOUNDS3( cgvm, args[3], verts * num, sizeof( polyVert_t ) );
 		re.AddPolyToScene( args[1], verts, VMA(3), num );
 		return 0;
@@ -748,6 +751,9 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		CL_GetCurrentSnapshotNumber( VMA(1), VMA(2) );
 		return 0;
 	case CG_GETSNAPSHOT:
+		if ( !args[2] )
+			return qfalse;
+		VM_CHECKBOUNDS( cgvm, args[2], sizeof( snapshot_t ) );
 		return CL_GetSnapshot( args[1], VMA(2) );
 	case CG_GETSERVERCOMMAND:
 		return CL_GetServerCommand( args[1] );
@@ -798,8 +804,10 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 	case CG_CEIL:
 		return FloatAsInt( ceil( VMF(1) ) );
 	case CG_TESTPRINTINT:
+		if ( !VMA(1) ) return 0;
 		return sprintf( VMA(1), "%i", (int)args[2] );
 	case CG_TESTPRINTFLOAT:
+		if ( !VMA(1) ) return 0;
 		return sprintf( VMA(1), "%f", VMF(2) );
 	case CG_ACOS:
 		return FloatAsInt( Q_acos( VMF(1) ) );

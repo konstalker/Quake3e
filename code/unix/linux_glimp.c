@@ -1627,7 +1627,6 @@ int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qboolean vul
 	win = XCreateWindow( dpy, root, 0, 0, actualWidth, actualHeight,
 		0, visinfo->depth, InputOutput, visinfo->visual, mask, &attr );
 
-
 	motifWMHints = XInternAtom( dpy, "_MOTIF_WM_HINTS", True );
 
 	if ( motifWMHints != None )

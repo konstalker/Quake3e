@@ -250,6 +250,7 @@ static float CL_KeyState( kbutton_t *key ) {
 			key->downtime = cl.cmdTiming.time;
 			key->consumed = qtrue;
 		}
+
 	}
 
 	return msec >= step ? 1.0f : (float)msec / step;

@@ -255,7 +255,7 @@ static struct BufferedFile *ReadBufferedFile(const char *name)
 	 */
 
 	BF->Length = ri.FS_ReadFile((char *) name, &buffer.v);
-	BF->Buffer = buffer.b;
+	BF->Buffer = BF->Length < 0 ? NULL : buffer.b;
 
 	/*
 	 *  Did we get it? Is it big enough?

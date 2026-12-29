@@ -1045,8 +1045,8 @@ static void S_Base_RawSamples( int samples, int rate, int width, int n_channels,
 				break;
 			dst = s_rawend&(MAX_RAW_SAMPLES-1);
 			s_rawend++;
-			s_rawsamples[dst].left = ((char *)data)[src*2] * intVolume;
-			s_rawsamples[dst].right = ((char *)data)[src*2+1] * intVolume;
+			s_rawsamples[dst].left = (((byte *)data)[src*2] - 128) * intVolume;
+			s_rawsamples[dst].right = (((byte *)data)[src*2+1] - 128) * intVolume;
 		}
 	}
 	else if (n_channels == 1 && width == 1)
@@ -1434,12 +1434,24 @@ static int S_MusicWorker( void *unused ) {
 	}
 }
 
+static qboolean S_ValidMusicFormat( const snd_info_t *info, const char *filename ) {
+	if ( info->channels < 1 || info->channels > 2 || (info->width != 1 && info->width != 2) ||
+		info->rate <= 0 || info->samples <= 0 ) {
+		Com_Printf( S_COLOR_YELLOW "WARNING: unsupported format in music file %s\n", filename );
+		return qfalse;
+	}
+	return qtrue;
+}
+
 static void S_StageMusicTrack( musicTrack_t *track ) {
 	track->buffered = S_CodecOpenBufferedStream( track->name, MUSIC_SNAPSHOT_BYTES, &track->needsFile );
 	if ( track->needsFile ) {
 		Com_Printf( S_COLOR_YELLOW "WARNING: couldn't stage music file %s; available only for AVI/journaling\n", track->name );
 	} else if ( !track->buffered ) {
 		Com_Printf( S_COLOR_YELLOW "WARNING: couldn't open music file %s\n", track->name );
+	} else if ( !S_ValidMusicFormat( &track->buffered->info, track->name ) ) {
+		S_CodecCloseStream( track->buffered );
+		track->buffered = NULL;
 	} else if ( track->buffered->info.channels != 2 || track->buffered->info.rate != 22050 ) {
 		Com_Printf( S_COLOR_YELLOW "WARNING: music file %s is not 22k stereo\n", track->name );
 	}
@@ -1515,8 +1527,15 @@ static int S_MusicMixFrames( const snd_info_t *info ) {
 	return frames > limit ? (int)limit : frames;
 }
 
-static void S_MixMusicFrames( const snd_info_t *info, int frames, const void *pcm ) {
+static qboolean S_MixMusicFrames( const snd_info_t *info, int frames, const void *pcm ) {
+	const int prevRawEnd = s_rawend;
 	S_Base_RawSamples( frames, info->rate, info->width, info->channels, pcm, s_musicVolume->value );
+	if ( s_rawend != prevRawEnd )
+		return qtrue;
+
+	// Stop a stalled update without joining the worker on the mixer path.
+	S_AbortBackgroundTrack();
+	return qfalse;
 }
 
 static void S_UpdateMusicFromQueue( void ) {
@@ -1554,7 +1573,8 @@ static void S_UpdateMusicFromQueue( void ) {
 			S_MusicStore( &s_music.read, read );
 			Sys_SignalWake( s_music.wake );
 		}
-		S_MixMusicFrames( info, got, pcm );
+		if ( !S_MixMusicFrames( info, got, pcm ) )
+			return;
 	}
 }
 
@@ -1576,8 +1596,14 @@ static void S_UpdateMusicSynchronous( void ) {
 				Com_LockEngine();
 				locked = qtrue;
 			}
-			if ( !file )
+			if ( !file ) {
 				file = S_CodecOpenStream( track->name );
+				if ( file && !S_ValidMusicFormat( &file->info, track->name ) ) {
+					S_MusicStore( &s_music.error, 1 );
+					play->part = MUSIC_END;
+					break;
+				}
+			}
 			stream = file;
 		}
 		if ( !stream ) {
@@ -1602,8 +1628,9 @@ static void S_UpdateMusicSynchronous( void ) {
 			play->part = MUSIC_END;
 			break;
 		}
+		if ( !S_MixMusicFrames( &stream->info, frames, pcm ) )
+			break;
 		play->frame += frames;
-		S_MixMusicFrames( &stream->info, frames, pcm );
 	}
 	S_CodecCloseStream( file );
 	if ( locked )

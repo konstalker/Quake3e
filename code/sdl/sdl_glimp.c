@@ -318,6 +318,7 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 	// Destroy existing state if it exists
 	if ( SDL_glContext != NULL )
 	{
+		SDL_GL_MakeCurrent( SDL_window, NULL );
 		SDL_GL_DeleteContext( SDL_glContext );
 		SDL_glContext = NULL;
 	}
@@ -346,7 +347,12 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 		flags |= SDL_WINDOW_BORDERLESS;
 	}
 
-	//flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+#ifdef MACOS_X
+	if ( fullscreen && ( !modeFS || !modeFS[0] || strcmp( modeFS, "-2" ) == 0 ) )
+	{
+		flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+	}
+#endif
 
 	colorBits = r_colorbits->value;
 
